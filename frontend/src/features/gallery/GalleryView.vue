@@ -119,7 +119,7 @@
             <SpinePreview
               v-else-if="currentSkin && currentSkin.type === 'spine' && currentSkin.asset"
               ref="previewEl"
-              :key="currentSkin.key"
+              :key="`${currentSkin.key}|${upscaleVersion}|${bgRenderNonce}`"
               :skin="currentSkin"
               :scale="scale"
               :offset-x="offsetX"
@@ -132,6 +132,8 @@
               :areas="spineAreas"
               :palette="bgColors"
               :bg-mode="bgStyle"
+              :cache-key="bgRenderNonce"
+              :atlas-file="upscaleAtlasFile"
               @animations="onAnimations"
               @error="onEngineError"
               @scale-change="scale = $event"
@@ -139,11 +141,12 @@
             />
             <StaticPreview
               v-else-if="currentSkin && currentSkin.type === 'static' && currentSkin.asset"
-              :key="currentSkin.key"
+              :key="`${currentSkin.key}|${upscaleVersion}`"
               :skin="currentSkin"
               :scale="scale"
               :offset-x="offsetX"
               :offset-y="offsetY"
+              :image-file="upscaleImageFile"
               @scale-change="scale = $event"
               @pan-change="offsetX = $event.x; offsetY = $event.y"
               @error="onEngineError"
@@ -274,6 +277,17 @@
               <button class="wc-btn anim-nav-btn" @click="stepAnim(1)">→</button>
             </div>
           </div>
+        </div>
+
+        <UpscaleCard
+          v-model="upscaleVersion"
+          :skin="currentSkin"
+          @update:info="upscaleInfo = $event"
+          @message="showMsg($event)"
+        />
+
+        <div v-if="currentSkin && currentSkin.type === 'spine' && currentSkin.asset" class="panel-card">
+          <BgUpscaleCard :skin="currentSkin" @reloaded="onBgUpscaleReloaded" />
         </div>
 
         <div class="panel-card">
@@ -446,6 +460,8 @@ import Live2DPreview from '../../components/Live2DPreview.vue'
 import StaticPreview from '../../components/StaticPreview.vue'
 import SpinePreview from '../../components/SpinePreview.vue'
 import SpineControls from '../../components/SpineControls.vue'
+import UpscaleCard from '../../components/UpscaleCard.vue'
+import BgUpscaleCard from '../../components/BgUpscaleCard.vue'
 
 const route = useRoute()
 const router = useRouter()
@@ -488,6 +504,19 @@ const dlProgress = reactive({ active: false, done: 0, total: 0, failed: 0, cance
 const dlStage = ref('')
 let dlSource = null
 const previewEl = ref(null)
+const bgRenderNonce = ref(0)
+const upscaleInfo = ref(null)
+const upscaleVersion = ref('none')
+const upscaleAtlasFile = computed(() => {
+  if (upscaleVersion.value === 'none') return ''
+  const v = (upscaleInfo.value?.versions || []).find((x) => x.id === upscaleVersion.value)
+  return currentSkin.value?.type === 'spine' && v ? v.atlas || '' : ''
+})
+const upscaleImageFile = computed(() => {
+  if (upscaleVersion.value === 'none') return ''
+  const v = (upscaleInfo.value?.versions || []).find((x) => x.id === upscaleVersion.value)
+  return currentSkin.value?.type === 'static' && v ? v.image || '' : ''
+})
 
 const batchPct = computed(() => {
   if (!batchTotal.value) return 0
@@ -708,6 +737,21 @@ watch(searchInput, (v) => {
 })
 
 watch(() => filters.type, () => clearSelection())
+watch(() => filters.search, (raw) => {
+  const kw = (raw || '').trim().toLowerCase()
+  if (!kw) return
+  const cur = selectedCharacter.value
+  if (cur && !cur.name.toLowerCase().includes(kw)) {
+    const idx = cur.skins.findIndex((k) => (k.name || '').toLowerCase().includes(kw))
+    if (idx >= 0) {
+      currentSkinIndex.value = idx
+      return
+    }
+  }
+  if (filtered.value.length && (!cur || !filtered.value.some((c) => c.id === cur.id))) {
+    selectCharacter(filtered.value[0])
+  }
+})
 
 const selectedCharacter = computed(() => characters.value.find((c) => c.id === selectedId.value) || null)
 const currentSkin = computed(() => selectedCharacter.value?.skins[currentSkinIndex.value] || null)
@@ -736,6 +780,16 @@ async function refreshBg() {
 }
 
 watch(currentSkin, () => refreshBg(), { immediate: true })
+watch(() => currentSkin.value?.key, (newKey, oldKey) => {
+  // 切换角色/装束时重置视角，避免上个角色的缩放/偏移带到新角色上；
+  // 仅监听 key：同装束下载完成或超分刷新列表时保持当前用户调整。
+  if (oldKey && newKey && newKey !== oldKey) {
+    scale.value = 100
+    offsetX.value = 0
+    offsetY.value = 0
+    alignment.value = 'center'
+  }
+})
 watch(currentSkin, () => {
   exportDone.value = false
   applyDone.value = false
@@ -917,7 +971,13 @@ async function runPoolWithRetry(targets, limit, onProgress, batchId) {
 
 function selectCharacter(character) {
   selectedId.value = character.id
-  currentSkinIndex.value = 0
+  const kw = filters.search.trim().toLowerCase()
+  let nextIdx = 0
+  if (kw && !character.name.toLowerCase().includes(kw)) {
+    const hit = character.skins.findIndex((k) => (k.name || '').toLowerCase().includes(kw))
+    if (hit >= 0) nextIdx = hit
+  }
+  currentSkinIndex.value = nextIdx
   animOptions.value = []
   animation.value = ''
 }
@@ -998,8 +1058,7 @@ function onSkinClick(item) {
   selectSkinItem(item)
 }
 
-// 上下键翻动左侧列表选中项（角色/装束切换）：按当前筛选列表移动选中位置，
-// 再滚动到可见。与缩放无关（切换角色不会缩放跳变）。
+// 上下键翻动左侧列表选中项（角色/装束切换）：按当前筛选列表移动选中位置，再滚动到可见。
 function railStep(dir) {
   const list = skinMode.value ? filteredSkins.value : filtered.value
   if (!list.length) return
@@ -1187,6 +1246,7 @@ function exportOptions() {
     intro: spineIntro.value,
     track: mouseTrackOn.value,
     interact: true,
+    upscaleVersion: upscaleVersion.value,
     // 完整立绘封面 + 与预览一致的取色（后端用同一调色板重绘封面背景）
     previewImage: exportCover(),
     previewColors: bgColors.value,
@@ -1233,6 +1293,11 @@ async function doApply() {
   }
 }
 
+function onBgUpscaleReloaded() {
+  upscaleVersion.value = 'none'
+  bgRenderNonce.value += 1
+}
+
 async function downloadCurrent() {
   const skin = currentSkin.value
   if (!skin) return
@@ -1250,6 +1315,7 @@ async function downloadCurrent() {
       playChime()
       showMsg('✓ 下载完成，已自动提取入库')
       characters.value = await bridge.listCharacters()
+      bgRenderNonce.value += 1
     } else {
       dlProgress.failed = 1
       showMsg(`✗ 下载失败：${(res && res.error) || '未知错误'}`)
@@ -1286,7 +1352,10 @@ async function downloadAll() {
   allDownloading.value = false
   finishDl()
   characters.value = await bridge.listCharacters()
-  if (res.done > 0) playChime()
+  if (res.done > 0) {
+    bgRenderNonce.value += 1
+    playChime()
+  }
   if (res.cancelled) {
     showMsg(`已取消：完成 ${res.done} 个，失败 ${res.failed} 个，取消 ${res.cancelledCount || 0} 个`)
   } else {
@@ -1303,7 +1372,7 @@ async function doExportImage() {
   try {
     let res
     if (skin.type === 'static') {
-      res = await bridge.exportImage(skin.character, skin.bundle, skin.name)
+      res = await bridge.exportImage(skin.character, skin.bundle, skin.name, upscaleVersion.value)
     } else if (skin.type === 'spine') {
       const dataUrl =
         previewEl.value && typeof previewEl.value.captureCover === 'function'

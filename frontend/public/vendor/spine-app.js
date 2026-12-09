@@ -61,6 +61,21 @@
     if (!gl) throw new Error('WebGL 不可用');
 
     var assetManager = new spine.AssetManager(gl, opts.prefix || '');
+    // cacheBust 开启时（预览器重下/超分刷新），同时给 json/atlas 与所有页 PNG 附同一版本号，
+    // 防止浏览器命中旧版 character.png 缓存去配新版 character.json/.atlas 导致 UV 错位。
+    var cacheBust = opts.cacheBust ? String(opts.cacheBust) : '';
+    function withCacheBust(p) {
+      if (!cacheBust || !p || p.indexOf('?') >= 0 || /^(data:|blob:)/i.test(p)) return p;
+      return p + '?v=' + encodeURIComponent(cacheBust);
+    }
+    if (cacheBust && typeof assetManager.loadTexture === 'function') {
+      var origLoadTexture = assetManager.loadTexture.bind(assetManager);
+      assetManager.loadTexture = function (path, onOk, onErr) {
+        return origLoadTexture(withCacheBust(path), onOk, onErr);
+      };
+    }
+    var atlasPath = withCacheBust(opts.atlasPath || 'character.atlas');
+    var jsonPath = withCacheBust(opts.jsonPath || 'character.json');
     var renderer = new spine.SceneRenderer(canvas, gl);
     var skeleton = null;
     var state = null;
@@ -68,6 +83,8 @@
     var headBone = null;
     var headAnchor = null;
     var destroyed = false;
+    var paused = false;
+    var rafId = 0;
     var lastTime = performance.now();
     var lastRender = 0;
     var react = { t: 0, duration: 0.55, kind: '', baseHead: null };
@@ -87,6 +104,7 @@
     var introAnim = '';
     var idleAnim = '';
     var idleStarted = false;
+    var introPendingReset = false;
     var actions = null;
     var itemVisible = {};
     var actionIndexMap = {};
@@ -95,30 +113,43 @@
     var mulState = {};
     var mulPending = null;
     var dragState = null;
+    var pendingDrag = null;
     var panState = null;
     var dragFinish = null;
+    var suppressClickUntil = 0;
     var clickTimes = [];
     var idleTimer = null;
+    var openingTimer = null;
+    var idleAnimTimer = null;
     var ready = false;
     // 交互区域叠加层（WE「交互区域」开关）：热区世界坐标矩形按帧同步成屏幕 DOM
     var areasEl = opts.areasEl || null;
     var showAreas = false;
     var areaEls = [];
-    // 页面焦点跟踪：WE 会把全局鼠标输入转发给壁纸页面（在别的应用里点击也会收到
-    // pointerdown），页面获得过焦点后只在仍有焦点时响应点击——直接点桌面时 WE 会把
-    // 焦点给壁纸页面，切到其它应用后焦点转走。从未获得过焦点的宿主保持原行为，
-    // 避免互动整体失效。
+    // 页面焦点跟踪：WE 会把全局鼠标输入转发给壁纸页面（即使前台开着别的非最大化应用），
+    // 因此必须严格要求当前实时拥有窗口焦点（document.hasFocus()）且未隐藏/暂停才响应互动，
+    // 不能对“从未获过焦点”放行——否则在壁纸刚启动还没点过桌面时，所有前台点击都会穿透触发。
     var pageFocused = false;
-    var focusSeen = false;
     function syncPageFocus() {
-      pageFocused = document.hasFocus();
-      if (pageFocused) focusSeen = true;
+      pageFocused = typeof document.hasFocus === 'function' ? document.hasFocus() : true;
     }
     syncPageFocus();
+    function onWindowBlur() {
+      pageFocused = false;
+      dragState = null;
+      pendingDrag = null;
+      panState = null;
+      canvas.style.cursor = opts.onPan ? 'grab' : 'default';
+    }
     window.addEventListener('focus', syncPageFocus);
-    window.addEventListener('blur', function () { pageFocused = false; });
+    window.addEventListener('blur', onWindowBlur);
     function pageActive() {
-      return !focusSeen || pageFocused;
+      if (destroyed || paused || document.hidden) return false;
+      if (typeof document.hasFocus === 'function') {
+        pageFocused = document.hasFocus();
+        return pageFocused;
+      }
+      return pageFocused;
     }
 
     var linesByCategory = {};
@@ -127,34 +158,97 @@
       (linesByCategory[line.category] = linesByCategory[line.category] || []).push(line);
     });
 
-    function showSubtitle(text) {
+    var audioSeq = 0;
+
+    function textHoldMs(text) {
+      var len = String(text || '').length;
+      return Math.min(7000, Math.max(2500, 1800 + len * 130));
+    }
+
+    function showSubtitle(text, holdMs) {
       // 开关关闭时强制清空，预览组件的 onSubtitle 路径也要拿到空串才能隐藏
       if (!options.subtitle) text = '';
-      if (typeof opts.onSubtitle === 'function') opts.onSubtitle(text);
-      if (!subtitleEl) return;
-      subtitleEl.textContent = text || '';
-      subtitleEl.classList.toggle('visible', !!text);
-      if (subtitleTimer) clearTimeout(subtitleTimer);
+      if (typeof opts.onSubtitle === 'function') opts.onSubtitle(text || '');
+      if (subtitleEl) {
+        subtitleEl.textContent = text || '';
+        subtitleEl.classList.toggle('visible', !!text);
+      }
+      if (subtitleTimer) {
+        clearTimeout(subtitleTimer);
+        subtitleTimer = null;
+      }
+      // 无论预览组件（onSubtitle）还是导出页面（subtitleEl）都统一定时清理，避免字幕常驻屏幕
       if (text) {
+        var wait = Number(holdMs) > 0 ? Number(holdMs) : textHoldMs(text);
         subtitleTimer = setTimeout(function () {
-          subtitleEl.classList.remove('visible');
-        }, 12000);
+          subtitleTimer = null;
+          if (destroyed) return;
+          if (typeof opts.onSubtitle === 'function') opts.onSubtitle('');
+          if (subtitleEl) subtitleEl.classList.remove('visible');
+        }, wait);
+      }
+    }
+
+    function haltAudio(el) {
+      if (!el) return;
+      try {
+        el.pause();
+        el.removeAttribute('src');
+        el.load();
+      } catch (e) {}
+    }
+
+    function stopAudio() {
+      if (root.__crossActiveAudio && root.__crossActiveAudio !== audio.current) {
+        haltAudio(root.__crossActiveAudio);
+      }
+      if (audio.current) {
+        haltAudio(audio.current);
+        if (root.__crossActiveAudio === audio.current) root.__crossActiveAudio = null;
+        audio.current = null;
+      } else {
+        root.__crossActiveAudio = null;
       }
     }
 
     function playAudio(line) {
-      if (!line || !voice) return;
-      if (!options.voice) { showSubtitle(line.text); return; }
+      if (destroyed || paused || !line || !voice) return;
+      var seq = ++audioSeq;
+      var text = line.text || '';
+      if (!options.voice || !line.file) {
+        showSubtitle(text, textHoldMs(text));
+        return;
+      }
       try {
-        if (audio.current) { audio.current.pause(); audio.current = null; }
+        stopAudio();
         var el = new Audio((voice.base || '') + line.file);
         el.volume = clamp(audio.volume, 0, 1);
         el.muted = audio.muted;
+        var handled = false;
+        var finish = function (delayMs) {
+          if (handled) return;
+          handled = true;
+          if (audio.current === el) audio.current = null;
+          if (root.__crossActiveAudio === el) root.__crossActiveAudio = null;
+          if (destroyed || seq !== audioSeq) return;
+          if (delayMs > 0) {
+            showSubtitle(text, delayMs);
+          } else {
+            showSubtitle('');
+          }
+        };
+        el.onended = function () { finish(0); };
+        el.onerror = function () { finish(textHoldMs(text)); };
         audio.current = el;
-        el.play().catch(function () {});
-        showSubtitle(line.text);
+        root.__crossActiveAudio = el;
+        // 播放期间给 15s 安全上限防止异常流卡死字幕；正常结束由 onended 立即淡出
+        showSubtitle(text, 15000);
+        var p = el.play();
+        if (p && typeof p.catch === 'function') {
+          p.catch(function () { finish(textHoldMs(text)); });
+        }
       } catch (e) {
-        showSubtitle(line.text);
+        showSubtitle(text, textHoldMs(text));
       }
     }
 
@@ -164,9 +258,14 @@
       return pool && pool.length ? pick(pool, Math.floor(Math.random() * pool.length)) : null;
     }
 
+    function hasAnim(name) {
+      return !!(skeleton && skeleton.data && name && skeleton.data.findAnimation(String(name)));
+    }
+
     function playClickAnim() {
       if (!clickAnims.length || !state) return false;
       var name = clickAnims[Math.floor(Math.random() * clickAnims.length)];
+      if (!hasAnim(name)) return false;
       slog('fallbackClick ' + name);
       startIdle();
       state.setAnimation(1, name, false);
@@ -377,6 +476,237 @@
       bgKey = key;
     }
 
+    // 交错战线过场黑幕 / 宽屏黑边遮罩槽：测量取景框时必须剔除，否则会把整个人物挤成画面中央一个小方块。
+    var MEASURE_MATTE_SLOTS = {
+      tx_bg_black: 1, tx_bg_black2: 1, tx_bg_black3: 1, tx_bg_black4: 1,
+      tx_bg_black10: 1, tx_bg_black11: 1, tx_bg_black12: 1, tx_bg_black13: 1,
+      tx_heiping2: 1, tx_heiping4: 1,
+      heiping: 1, heiping2: 1, heiping3: 1,
+      heikuang: 1, aaakuang: 1, bgkuang1: 1, bgkuang2: 1,
+      camera_black: 1, ui_black: 1, ui_black1: 1, shockblack: 1,
+    };
+    // 静态黑边外框（与 ArtHub frameMattes/wideEdge 同源）：非入场状态下屏蔽，避免黑条盖住壁纸背景。
+    var DRAW_MATTE_SLOTS = {
+      tx_bg_black: 1, tx_bg_black2: 1, tx_bg_black3: 1, tx_bg_black4: 1,
+      tx_bg_black10: 1, tx_bg_black11: 1, tx_bg_black12: 1, tx_bg_black13: 1,
+      tx_heiping2: 1, tx_heiping4: 1,
+      heikuang: 1, aaakuang: 1, bgkuang1: 1, bgkuang2: 1,
+      camera_black: 1,
+    };
+
+    function isCensorSlot(slot) {
+      // 国服官方 Spine 包附带的和谐遮罩：hexie_*、警戒封条（tape1/tape2/...）、马赛克（mosaic 及伴生 smog）
+      // 注意：不可用子串匹配 "tape"，否则会误伤 6009_curtana04 的 tape_1/2 皮带与 3018/2004/5025 等角色服饰丝带
+      var sname = String((slot && slot.data && slot.data.name) || '').toLowerCase();
+      if (sname.indexOf('hexie') >= 0 || /^tape\d+$/.test(sname) || sname === 'mosaic') return true;
+      var att = slot && slot.attachment;
+      var rname = String((att && att.region && att.region.name) || (att && att.name) || '').toLowerCase();
+      if (rname.indexOf('hexie') >= 0 || rname === 'mosaic') return true;
+      if (sname === 'smog' && rname === 'smog') {
+        var skData = slot.bone && slot.bone.skeleton && slot.bone.skeleton.data;
+        if (skData && typeof skData.findSlot === 'function' && skData.findSlot('mosaic')) return true;
+      }
+      return false;
+    }
+
+    function isMatteSlot(slot, map) {
+      if (isCensorSlot(slot)) return true;
+      var sname = String((slot && slot.data && slot.data.name) || '').toLowerCase();
+      if (map[sname]) return true;
+      var rname = String((slot && slot.attachment && slot.attachment.region && slot.attachment.region.name) || '').toLowerCase();
+      return !!(rname && map[rname]);
+    }
+
+    function drawSkeletonWithMatteMask(sk, map, enabled) {
+      var muted = [];
+      for (var i = 0; i < sk.slots.length; i++) {
+        var slot = sk.slots[i];
+        if (slot.color.a > 0 && (isCensorSlot(slot) || (enabled && isMatteSlot(slot, map)))) {
+          muted.push([slot, slot.color.a]);
+          slot.color.a = 0;
+        }
+      }
+      if (!muted.length) {
+        renderer.drawSkeleton(sk, true);
+        return;
+      }
+      try {
+        renderer.drawSkeleton(sk, true);
+      } finally {
+        for (var j = 0; j < muted.length; j++) muted[j][0].color.a = muted[j][1];
+      }
+    }
+
+    function measureVisibleBounds(sk, skipMatte) {
+      var minX = Infinity, minY = Infinity, maxX = -Infinity, maxY = -Infinity;
+      var scratch = [];
+      var slots = (sk.drawOrder && sk.drawOrder.length) ? sk.drawOrder : sk.slots;
+      var skA = sk.color ? sk.color.a : 1;
+      if (skA <= 0.001) return null;
+      for (var i = 0; i < slots.length; i++) {
+        var slot = slots[i];
+        var att = slot.attachment;
+        if (!att || !slot.bone || !slot.bone.active) continue;
+        if (slot.color.a <= 0.001 || (att.color && att.color.a <= 0.001)) continue;
+        if (skipMatte && isMatteSlot(slot, MEASURE_MATTE_SLOTS)) continue;
+        var count = 0;
+        if (att instanceof spine.RegionAttachment) {
+          count = 8;
+          att.computeWorldVertices(slot, scratch, 0, 2);
+        } else if (att instanceof spine.MeshAttachment) {
+          count = att.worldVerticesLength || 0;
+          if (count > 0) att.computeWorldVertices(slot, 0, count, scratch, 0, 2);
+        } else {
+          continue;
+        }
+        for (var k = 0; k < count; k += 2) {
+          var x = scratch[k], y = scratch[k + 1];
+          if (isFinite(x) && isFinite(y)) {
+            if (x < minX) minX = x;
+            if (x > maxX) maxX = x;
+            if (y < minY) minY = y;
+            if (y > maxY) maxY = y;
+          }
+        }
+      }
+      if (!isFinite(minX) || maxX - minX <= 1 || maxY - minY <= 1) return null;
+      return { x: minX, y: minY, width: maxX - minX, height: maxY - minY };
+    }
+
+    // 在同一 WebGL context 离屏透明 FBO 渲染一帧 idle 姿态并做像素 alpha 扫描（参考 ArtHub fitVisiblePixels）：
+    // 剔除大面积透明留白与边缘 1% 零散特效粒子，让所有角色自然占满并居中预览框。
+    function refinePixelBounds(sk, initialBox, pass) {
+      if (!initialBox || initialBox.width <= 1 || initialBox.height <= 1) return initialBox;
+      var depth = pass || 0;
+      var prevFbo = gl.getParameter(gl.FRAMEBUFFER_BINDING);
+      var prevVp = gl.getParameter(gl.VIEWPORT);
+      var cam = renderer.camera;
+      var savedCam = {
+        x: cam.position.x, y: cam.position.y, zoom: cam.zoom,
+        vw: cam.viewportWidth, vh: cam.viewportHeight,
+      };
+      var tex = null, fbo = null;
+      try {
+        var aspect = Math.max(0.25, Math.min(4, initialBox.width / Math.max(1, initialBox.height)));
+        var fboW = aspect >= 1 ? 512 : Math.max(128, Math.round(512 * aspect));
+        var fboH = aspect >= 1 ? Math.max(128, Math.round(512 / aspect)) : 512;
+        tex = gl.createTexture();
+        fbo = gl.createFramebuffer();
+        if (!tex || !fbo) return initialBox;
+        gl.bindTexture(gl.TEXTURE_2D, tex);
+        gl.texImage2D(gl.TEXTURE_2D, 0, gl.RGBA, fboW, fboH, 0, gl.RGBA, gl.UNSIGNED_BYTE, null);
+        gl.texParameteri(gl.TEXTURE_2D, gl.TEXTURE_MIN_FILTER, gl.LINEAR);
+        gl.texParameteri(gl.TEXTURE_2D, gl.TEXTURE_MAG_FILTER, gl.LINEAR);
+        gl.texParameteri(gl.TEXTURE_2D, gl.TEXTURE_WRAP_S, gl.CLAMP_TO_EDGE);
+        gl.texParameteri(gl.TEXTURE_2D, gl.TEXTURE_WRAP_T, gl.CLAMP_TO_EDGE);
+        gl.bindFramebuffer(gl.FRAMEBUFFER, fbo);
+        gl.framebufferTexture2D(gl.FRAMEBUFFER, gl.COLOR_ATTACHMENT0, gl.TEXTURE_2D, tex, 0);
+        if (gl.checkFramebufferStatus(gl.FRAMEBUFFER) !== gl.FRAMEBUFFER_COMPLETE) return initialBox;
+
+        var fit = Math.min(fboW / initialBox.width, fboH / initialBox.height) * 0.96;
+        if (!isFinite(fit) || fit <= 0) return initialBox;
+        cam.viewportWidth = fboW;
+        cam.viewportHeight = fboH;
+        cam.zoom = 1 / fit;
+        cam.position.x = initialBox.x + initialBox.width / 2;
+        cam.position.y = initialBox.y + initialBox.height / 2;
+        cam.update();
+
+        gl.viewport(0, 0, fboW, fboH);
+        gl.clearColor(0, 0, 0, 0);
+        gl.clear(gl.COLOR_BUFFER_BIT);
+        renderer.begin();
+        drawSkeletonWithMatteMask(sk, MEASURE_MATTE_SLOTS, true);
+        renderer.end();
+
+        var pixels = new Uint8Array(fboW * fboH * 4);
+        gl.readPixels(0, 0, fboW, fboH, gl.RGBA, gl.UNSIGNED_BYTE, pixels);
+        var rows = new Uint32Array(fboH), cols = new Uint32Array(fboW);
+        var left = fboW, right = -1, bottom = fboH, top = -1, count = 0;
+        for (var py = 0; py < fboH; py++) {
+          for (var px = 0; px < fboW; px++) {
+            if (pixels[(py * fboW + px) * 4 + 3] <= 8) continue;
+            rows[py]++; cols[px]++; count++;
+            if (px < left) left = px;
+            if (px > right) right = px;
+            if (py < bottom) bottom = py;
+            if (py > top) top = py;
+          }
+        }
+        if (count < 16 || right - left < 4 || top - bottom < 4) return initialBox;
+        var trimEdge = function (hist, lo, hi) {
+          var sum = 0, s = lo, e = hi;
+          for (var i = lo; i <= hi; i++) { sum += hist[i]; if (sum > count * 0.01) { s = i; break; } }
+          sum = 0;
+          for (var j = hi; j >= lo; j--) { sum += hist[j]; if (sum > count * 0.01) { e = j; break; } }
+          // 与 ArtHub 一致：外围 1% 像素若明显收缩包围盒，说明是远端飞散粒子，裁掉避免挤小主体
+          return (e - s < (hi - lo) * 0.8) ? [s, e] : [lo, hi];
+        };
+        var lr = trimEdge(cols, left, right);
+        var bt = trimEdge(rows, bottom, top);
+        left = lr[0]; right = lr[1]; bottom = bt[0]; top = bt[1];
+        var worldPerPx = cam.zoom;
+        var tight = {
+          x: cam.position.x + (left / fboW - 0.5) * fboW * worldPerPx,
+          y: cam.position.y + (bottom / fboH - 0.5) * fboH * worldPerPx,
+          width: Math.max(1, (right - left + 1) * worldPerPx),
+          height: Math.max(1, (top - bottom + 1) * worldPerPx),
+        };
+        if (depth === 0 && (tight.width < initialBox.width * 0.45 || tight.height < initialBox.height * 0.45)) {
+          return refinePixelBounds(sk, tight, 1);
+        }
+        return tight;
+      } catch (e) {
+        return initialBox;
+      } finally {
+        gl.bindFramebuffer(gl.FRAMEBUFFER, prevFbo || null);
+        if (prevVp && prevVp.length === 4) gl.viewport(prevVp[0], prevVp[1], prevVp[2], prevVp[3]);
+        gl.bindTexture(gl.TEXTURE_2D, null);
+        if (fbo) gl.deleteFramebuffer(fbo);
+        if (tex) gl.deleteTexture(tex);
+        cam.position.x = savedCam.x;
+        cam.position.y = savedCam.y;
+        cam.zoom = savedCam.zoom;
+        cam.viewportWidth = savedCam.vw;
+        cam.viewportHeight = savedCam.vh;
+        cam.update();
+      }
+    }
+
+    function computeFramingBounds(sk, data, animName) {
+      var sampleState = new spine.AnimationState(new spine.AnimationStateData(data));
+      var candidates = [];
+      if (animName) candidates.push(animName);
+      (data.animations || []).forEach(function (a) {
+        if (a && a.name && a.name !== animName) candidates.push(a.name);
+      });
+      var raw = null;
+      for (var i = 0; i < candidates.length; i++) {
+        sk.setToSetupPose();
+        sampleState.clearTracks();
+        sampleState.setAnimation(0, candidates[i], true);
+        sampleState.update(0.1);
+        sampleState.apply(sk);
+        sk.updateWorldTransform(spine.Physics.update);
+        raw = measureVisibleBounds(sk, true) || measureVisibleBounds(sk, false);
+        if (raw) break;
+      }
+      if (!raw) {
+        sk.setToSetupPose();
+        sk.updateWorldTransform(spine.Physics.update);
+        var fallback = sk.getBoundsRect();
+        raw = {
+          x: fallback.x, y: fallback.y,
+          width: Math.max(1, fallback.width), height: Math.max(1, fallback.height),
+        };
+      }
+      var refined = refinePixelBounds(sk, raw, 0);
+      // 恢复到未应用采样动画的初始状态，避免影响后续入场动画第 0 帧表现
+      sk.setToSetupPose();
+      sk.updateWorldTransform(spine.Physics.update);
+      return refined;
+    }
+
     function paintWorld() {
       // 清屏 + 背景 + 当前骨架姿态（animate 与封面截图共用）
       gl.viewport(0, 0, canvas.width, canvas.height);
@@ -392,15 +722,21 @@
         renderer.drawTexture(bgTexture, cam.position.x - worldW / 2, cam.position.y - worldH / 2,
           worldW, worldH);
       }
-      renderer.drawSkeleton(skeleton, true);
+      var entry0 = state && state.getCurrent ? state.getCurrent(0) : null;
+      var entry1 = actionEntry();
+      var playingIntro = !!(
+        (entry0 && entry0.animation && /^in$/i.test(entry0.animation.name)) ||
+        (entry1 && entry1.animation && /^in$/i.test(entry1.animation.name))
+      );
+      drawSkeletonWithMatteMask(skeleton, DRAW_MATTE_SLOTS, !playingIntro);
       renderer.end();
     }
 
     function animate(now) {
-      if (destroyed) return;
+      if (destroyed || paused) { rafId = 0; return; }
       var fps = Number(options.targetFps) || 0;
       if (fps > 0 && now - lastRender < 1000 / fps - 1.5) {
-        requestAnimationFrame(animate);
+        rafId = requestAnimationFrame(animate);
         return;
       }
       lastRender = now;
@@ -411,7 +747,7 @@
         state.update(dt);
         state.apply(skeleton);
         if (idleStarted) {
-          if (!state.getCurrent(0) && idleAnim) state.setAnimation(0, idleAnim, true);
+          if (!state.getCurrent(0) && idleAnim && hasAnim(idleAnim)) state.setAnimation(0, idleAnim, true);
         } else if (!state.getCurrent(1)) {
           startIdle();
         }
@@ -483,7 +819,7 @@
       }
       paintWorld();
       if (showAreas) syncAreas();
-      requestAnimationFrame(animate);
+      rafId = requestAnimationFrame(animate);
     }
 
     var resizePending = false;
@@ -617,7 +953,17 @@
     }
 
     function startIdle() {
-      if (idleStarted || !state || !idleAnim) return;
+      if (!state || !idleAnim || !hasAnim(idleAnim)) return;
+      var cur0 = state.getCurrent(0);
+      // 若用户提前互动打断仍在播放的入场动画 in，先把骨架复位到 setup pose 再切待机，避免残留透明/隐藏部件
+      if (introPendingReset || (cur0 && cur0.animation && cur0.animation.name === introAnim)) {
+        introPendingReset = false;
+        if (skeleton) skeleton.setToSetupPose();
+        state.setAnimation(0, idleAnim, true);
+        idleStarted = true;
+        return;
+      }
+      if (idleStarted) return;
       state.setAnimation(0, idleAnim, true);
       idleStarted = true;
     }
@@ -626,7 +972,12 @@
       if (!state || !item || !item.name) return false;
       lastAction = item.name;
       startIdle();
-      state.setAnimation(1, item.name, false);
+      if (hasAnim(item.name)) {
+        state.setAnimation(1, item.name, false);
+      } else {
+        slog('skip missing anim ' + item.name);
+        reactNow('body');
+      }
       if (item.audio && item.audio.length) {
         // 同一动作的台词按顺序轮换（游戏里 clicks/actions 走 records 顺序），不随机重复
         var cursor = audioCursor[item.name] || 0;
@@ -636,12 +987,16 @@
         if (item.hideTxt) showSubtitle('');
       }
       applyActivation(item);
-      if (item.changeIdle && item.changeIdle.anim) {
+      if (item.changeIdle && item.changeIdle.anim && hasAnim(item.changeIdle.anim)) {
         var anim = item.changeIdle.anim;
         var delay = Number(item.changeIdle.delay) || 0;
-        setTimeout(function () {
-          idleAnim = anim;
-          if (state && idleStarted) state.setAnimation(0, anim, true);
+        if (idleAnimTimer) clearTimeout(idleAnimTimer);
+        idleAnimTimer = setTimeout(function () {
+          idleAnimTimer = null;
+          if (!destroyed && state && hasAnim(anim)) {
+            idleAnim = anim;
+            if (idleStarted) state.setAnimation(0, anim, true);
+          }
         }, delay);
       }
       return true;
@@ -697,6 +1052,18 @@
     st.lastAt = now;
     mulState[item.name] = st;
 
+    var isFinal = st.stage >= item.clicks.length;
+    if (!hasAnim(item.name)) {
+      slog('skip missing mulClick anim ' + item.name);
+      reactNow('body');
+      playStageAudio(item, isFinal && item.audio ? item.audio.length - 1 : st.stage - 1);
+      if (isFinal) {
+        st.stage = 0;
+        applyActivation(item);
+      }
+      return;
+    }
+
     var startTime = Number(st.trackTime) || 0;
     var entry = state.setAnimation(1, item.name, false);
     var duration = animDuration(item.name);
@@ -732,6 +1099,11 @@
       if (!state) return;
       startIdle();
       lastAction = item.name;
+      if (!hasAnim(item.name)) {
+        slog('skip missing drag anim ' + item.name);
+        playStageAudio(item, 0);
+        return;
+      }
       var entry = state.setAnimation(1, item.name, false);
       entry.timeScale = 0;
       dragState = {
@@ -800,10 +1172,10 @@
         var world = worldFromScreen(px, py);
         var action = findAction(world);
         downAt = { x: e.clientX, y: e.clientY };
+        pendingDrag = null;
         if (action && action.gesture && action.gestureDatas) {
-          startDrag(action, e.clientX, e.clientY);
-          try { canvas.setPointerCapture(e.pointerId); } catch (err) {}
-          e.preventDefault();
+          // 延迟到真实拖动超过 4px 再启动拖拽与语音：WE 前台穿透的 bare pointerdown 不触发
+          pendingDrag = { action: action, x: e.clientX, y: e.clientY, pointerId: e.pointerId };
         } else if (opts.onPan) {
           panState = { x: e.clientX, y: e.clientY, moved: false, dx: 0, dy: 0, raf: 0 };
           if (opts.onPanStart) opts.onPanStart();
@@ -811,6 +1183,17 @@
         }
       });
       canvas.addEventListener('pointermove', function (e) {
+        if (pendingDrag && !dragState) {
+          if (Math.hypot(e.clientX - pendingDrag.x, e.clientY - pendingDrag.y) > 4) {
+            var pd = pendingDrag;
+            pendingDrag = null;
+            startDrag(pd.action, pd.x, pd.y);
+            moveDrag(e.clientX, e.clientY);
+            try { canvas.setPointerCapture(pd.pointerId); } catch (err) {}
+            e.preventDefault();
+          }
+          return;
+        }
         if (dragState) {
           moveDrag(e.clientX, e.clientY);
           e.preventDefault();
@@ -834,45 +1217,53 @@
         e.preventDefault();
       });
       canvas.addEventListener('pointerup', function (e) {
-        if (!options.interact || !ready) return;
-        if (!pageActive()) return;
-        if (typeof opts.isAdjusting === 'function' && opts.isAdjusting()) return;
-        if (e.button != null && e.button !== 0) return;
+        pendingDrag = null;
         if (dragState) {
           endDrag();
           downAt = null;
+          suppressClickUntil = performance.now() + 300;
           return;
         }
         if (panState) {
           var panned = panState.moved;
           if (panned) flushPan(); // 松手前把最后一次位移落盘，避免停在旧位置
           panState = null;
-          canvas.style.cursor = 'grab';
+          canvas.style.cursor = opts.onPan ? 'grab' : 'default';
           if (panned) {
             downAt = null;
+            suppressClickUntil = performance.now() + 300;
             return;
           }
         }
-        // 拖动过就不当点击处理
+      });
+      // 点击互动只绑定原生 DOM click（与无期迷途/MyGO 一致）：
+      // WE 在 playbackfocus=run 下用全局钩子向 CEF 灌 pointer 事件且 CEF OSR 长期保持 hasFocus()=true，
+      // pointerdown/pointerup 会穿透触发，而 DOM click 仅响应真实壁纸点击。
+      canvas.addEventListener('click', function (e) {
+        if (!options.interact || !ready) return;
+        if (!pageActive()) return;
+        if (typeof opts.isAdjusting === 'function' && opts.isAdjusting()) return;
+        if (e.button != null && e.button !== 0) return;
+        if (performance.now() < suppressClickUntil) return;
         if (downAt && (Math.abs(e.clientX - downAt.x) > 6 || Math.abs(e.clientY - downAt.y) > 6)) {
           downAt = null;
           return;
         }
+        downAt = null;
         var rect = canvas.getBoundingClientRect();
         var px = (e.clientX - rect.left) * (canvas.width / Math.max(1, rect.width));
         var py = (e.clientY - rect.top) * (canvas.height / Math.max(1, rect.height));
         var world = worldFromScreen(px, py);
-        if (world.x < bounds.x || world.x > bounds.x + bounds.width) return;
-        if (world.y < bounds.y || world.y > bounds.y + bounds.height) return;
         var action = findAction(world);
         if (action) {
           if (action.clicks && action.clicks.length) startMultiClick(action);
           else performAction(action);
           return;
         }
+        if (world.x < bounds.x || world.x > bounds.x + bounds.width) return;
+        if (world.y < bounds.y || world.y > bounds.y + bounds.height) return;
         // 没有热区配置时才退回粗略的头/身体判定（游戏里点热区外也是无反应的）。
-        // 有热区配置的装束点空白处不再误触发「接触」——WE 会全局转发鼠标点击，
-        // 不收紧这里的话在别的应用里点一下也可能随机冒出台词。
+        // 有热区配置的装束点空白处不再误触发「接触」
         if (actions && actions.items.length) return;
         var isHead = false;
         if (headAnchor && isFinite(headAnchor.worldX)) {
@@ -900,45 +1291,55 @@
       pending += 1;
       assetManager[method](path, function () {
         pending -= 1;
-        if (pending === 0) setup();
+        if (!destroyed && pending === 0) setup();
       }, function (p, message) {
         pending -= 1;
-        if (opts.onError) opts.onError(message);
-        if (pending === 0) setup();
+        if (!destroyed && opts.onError) opts.onError(message);
+        if (!destroyed && pending === 0) setup();
       });
     }
 
     function setup() {
+      if (destroyed) return;
       try {
-        var atlas = assetManager.require(opts.atlasPath || 'character.atlas');
-        var json = assetManager.require(opts.jsonPath || 'character.json');
+        var atlas = assetManager.require(atlasPath);
+        var json = assetManager.require(jsonPath);
         if (!atlas || !json) throw new Error('资源加载失败');
         var loader = new spine.AtlasAttachmentLoader(atlas);
         var skeletonJson = new spine.SkeletonJson(loader);
         var data = skeletonJson.readSkeletonData(json);
         skeleton = new spine.Skeleton(data);
-        skeleton.setToSetupPose();
-        skeleton.updateWorldTransform(spine.Physics.update);
-        var rect = skeleton.getBoundsRect();
-        bounds = {
-          x: rect.x, y: rect.y,
-          width: Math.max(1, rect.width), height: Math.max(1, rect.height),
-        };
-        var headBones = findHeadBones(skeleton);
-        headAnchor = headBones.anchor;
-        headBone = headBones.rotate;
-        state = new spine.AnimationState(new spine.AnimationStateData(data));
         var names = (data.animations || []).map(function (a) { return a.name; });
         idleAnims = names.filter(function (n) { return /^idle/i.test(n); });
         clickAnims = names.filter(function (n) { return /^click/i.test(n); });
         introAnim = names.find(function (n) { return /^in$/i.test(n); }) || '';
         var idle = idleAnims[0] || names[0] || '';
         idleAnim = idle;
-        if (introAnim && options.intro) {
-          state.setAnimation(1, introAnim, false);
-          var introData = (data.animations || []).find(function (a) { return a.name === introAnim; });
-          var waitMs = Math.max(300, ((introData && introData.duration) || 1.2) * 1000);
-          setTimeout(startIdle, waitMs);
+        bounds = computeFramingBounds(skeleton, data, idle);
+        var headBones = findHeadBones(skeleton);
+        headAnchor = headBones.anchor;
+        headBone = headBones.rotate;
+        state = new spine.AnimationState(new spine.AnimationStateData(data));
+        state.addListener({
+          end: function (entry) {
+            // 入场动画 in 放到 track0 并紧接待机；in 结束瞬时复位一次 setup pose，
+            // 防止 in 里临时隐藏/置零的身体部位、腿部或配饰（idle 未再设关键帧）在待机中缺失；
+            // 点击动作仍在 track1 播放且结束时不复位，保留换装/脱衣等槽位状态持久。
+            if (introPendingReset && entry && entry.trackIndex === 0 &&
+                entry.animation && entry.animation.name === introAnim) {
+              introPendingReset = false;
+              if (skeleton) skeleton.setToSetupPose();
+            }
+          },
+        });
+        if (introAnim && options.intro && idleAnim) {
+          introPendingReset = true;
+          state.setAnimation(0, introAnim, false);
+          state.addAnimation(0, idleAnim, true, 0);
+          idleStarted = true;
+        } else if (introAnim && options.intro) {
+          introPendingReset = true;
+          state.setAnimation(0, introAnim, false);
         } else {
           startIdle();
         }
@@ -955,16 +1356,21 @@
         }
         if (opts.onReady) opts.onReady({ animations: (data.animations || []).map(function (a) { return a.name; }) });
         var opening = speak('登录');
-        if (opening) setTimeout(function () { playAudio(opening); }, 600);
+        if (opening) {
+          openingTimer = setTimeout(function () {
+            openingTimer = null;
+            if (!destroyed && !paused) playAudio(opening);
+          }, 600);
+        }
         scheduleIdle();
       } catch (e) {
         if (opts.onError) opts.onError(String(e && e.message || e));
       }
     }
 
-    loadOne('loadTextureAtlas', opts.atlasPath || 'character.atlas');
-    loadOne('loadJson', opts.jsonPath || 'character.json');
-    requestAnimationFrame(animate);
+    loadOne('loadTextureAtlas', atlasPath);
+    loadOne('loadJson', jsonPath);
+    rafId = requestAnimationFrame(animate);
     root.addEventListener('resize', applyCamera);
 
     return {
@@ -986,8 +1392,27 @@
           state.timeScale = Math.max(0.25, Math.min(2, (Number(next.speed) || 100) / 100));
         }
         if ('volume' in (next || {})) audio.volume = Number(next.volume);
-        if ('voice' in (next || {})) audio.muted = !next.voice;
+        if ('voice' in (next || {})) {
+          audio.muted = !next.voice;
+          if (!next.voice) stopAudio();
+        }
         if ('idleInterval' in (next || {})) scheduleIdle();
+      },
+      setPaused: function (on) {
+        var next = !!on;
+        if (next === paused || destroyed) return;
+        paused = next;
+        if (paused) {
+          stopAudio();
+          showSubtitle('');
+          if (idleTimer) { clearTimeout(idleTimer); idleTimer = null; }
+          if (openingTimer) { clearTimeout(openingTimer); openingTimer = null; }
+          if (rafId) { cancelAnimationFrame(rafId); rafId = 0; }
+        } else {
+          lastTime = performance.now();
+          if (!rafId) rafId = requestAnimationFrame(animate);
+          scheduleIdle();
+        }
       },
       // 交互区域叠加层开关（WE「交互区域」属性 / 预览控制面板共用）
       setAreasVisible: function (on) {
@@ -1068,10 +1493,17 @@
       },
       destroy: function () {
         destroyed = true;
-        if (idleTimer) clearTimeout(idleTimer);
-        if (subtitleTimer) clearTimeout(subtitleTimer);
-        if (audio.current) { audio.current.pause(); audio.current = null; }
-        if (ready) state.clearTracks();
+        if (rafId) { cancelAnimationFrame(rafId); rafId = 0; }
+        if (idleTimer) { clearTimeout(idleTimer); idleTimer = null; }
+        if (openingTimer) { clearTimeout(openingTimer); openingTimer = null; }
+        if (idleAnimTimer) { clearTimeout(idleAnimTimer); idleAnimTimer = null; }
+        if (subtitleTimer) { clearTimeout(subtitleTimer); subtitleTimer = null; }
+        stopAudio();
+        window.removeEventListener('focus', syncPageFocus);
+        window.removeEventListener('blur', onWindowBlur);
+        root.removeEventListener('resize', applyCamera);
+        if (ready && state) state.clearTracks();
+        try { if (assetManager && assetManager.dispose) assetManager.dispose(); } catch (e) {}
       },
     };
   }

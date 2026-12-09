@@ -22,6 +22,7 @@ const props = defineProps({
   scale: { type: Number, default: 100 },
   offsetX: { type: Number, default: 0 },
   offsetY: { type: Number, default: 0 },
+  imageFile: { type: String, default: '' },
 })
 const emit = defineEmits(['ready', 'error', 'scaleChange', 'panChange'])
 
@@ -33,7 +34,8 @@ let ro = null
 
 const imgUrl = computed(() => {
   const asset = props.skin.asset
-  return asset ? assetUrl(asset.dir + '/' + asset.image) : ''
+  if (!asset) return ''
+  return assetUrl(`${asset.dir}/${props.imageFile || asset.image}`)
 })
 
 const imgStyle = computed(() => {

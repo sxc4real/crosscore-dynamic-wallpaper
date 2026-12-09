@@ -42,6 +42,8 @@ hiddenimports = [
     "core.wallpaper",
     "core.voice",
     "core.unityfs",
+    "core.bg_upscaler",
+    "core.upscaler",
     "plugins.sources.crosscore_cdn",
     "plugins.extractors.crosscore_spine",
     "plugins.extractors.crosscore_static",

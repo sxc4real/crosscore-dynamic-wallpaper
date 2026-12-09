@@ -3,11 +3,12 @@
 
 const isPywebview = () => typeof window !== 'undefined' && !!window.pywebview
 
-// 开发模式下预览素材走 Vite 的 /@fs/，需要磁盘绝对路径；路径集中在
-// .env.development 的 VITE_DEV_RESOURCES 配置，换机器开发只需改 env 文件。
-const DEV_RESOURCES = import.meta.env.VITE_DEV_RESOURCES || ''
+// 开发模式下预览素材走 Vite 的 /@fs/，由 vite.config.js 自动注入当前仓库 ../resources，
+// 也可在 .env.development 通过 VITE_DEV_RESOURCES 显式覆盖。
+const DEV_RESOURCES = (import.meta.env.VITE_DEV_RESOURCES || '').replace(/\/+$/, '')
+const DEV_RESOURCES_URL = DEV_RESOURCES ? encodeURI(DEV_RESOURCES).replace(/#/g, '%23') : ''
 // 打包版通过 .env.packaged 的 VITE_API_BASE 指向自己的后端端口，避免连到开发版后端
-const API_BASE = import.meta.env.VITE_API_BASE || 'http://127.0.0.1:8766'
+const API_BASE = import.meta.env.VITE_API_BASE || 'http://127.0.0.1:8862'
 
 const API_ACTIONS = {
   downloadSkin: { path: '/api/download', method: 'POST' },
@@ -28,6 +29,13 @@ const API_ACTIONS = {
   exportImageData: { path: '/api/export-image-data', method: 'POST' },
   applyWallpaper: { path: '/api/apply', method: 'POST' },
   getPalette: { path: '/api/palette', method: 'POST' },
+  bgUpscaleStatus: { path: '/api/bg-upscale/status', method: 'POST' },
+  upscaleSkinBg: { path: '/api/bg-upscale/apply', method: 'POST' },
+  restoreSkinBg: { path: '/api/bg-upscale/restore', method: 'POST' },
+  getUpscaleVersions: { path: '/api/upscale/versions', method: 'GET' },
+  upscaleSkin: { path: '/api/upscale', method: 'POST' },
+  deleteUpscaleVersion: { path: '/api/upscale/delete', method: 'POST' },
+  ensureVoice: { path: '/api/voice/ensure', method: 'POST' },
   getConfig: { path: '/api/config', method: 'GET' },
   setConfig: { path: '/api/config', method: 'POST' },
 }
@@ -39,9 +47,31 @@ const PY_API_NAMES = {
 }
 
 function bodyFor(name, args) {
-  if (name === 'downloadSkin' || name === 'deleteSkin' || name === 'exportImage') {
+  if (name === 'downloadSkin' || name === 'deleteSkin' || name === 'bgUpscaleStatus' || name === 'restoreSkinBg' || name === 'ensureVoice') {
     const [character, bundle, skinName, downloadId] = args
     return { character: character || '', bundle: bundle || '', name: skinName || '', download_id: downloadId || '' }
+  }
+  if (name === 'exportImage') {
+    const [character, bundle, skinName, upscaleVersion] = args
+    return { character: character || '', bundle: bundle || '', name: skinName || '', upscaleVersion: upscaleVersion || 'none' }
+  }
+  if (name === 'upscaleSkin') {
+    const [character, bundle, skinName, options] = args
+    return { character: character || '', bundle: bundle || '', name: skinName || '', ...(options || {}) }
+  }
+  if (name === 'deleteUpscaleVersion') {
+    const [character, bundle, skinName, version] = args
+    return { character: character || '', bundle: bundle || '', name: skinName || '', version: version || '' }
+  }
+  if (name === 'upscaleSkinBg') {
+    const [character, bundle, skinName, algorithm, scale] = args
+    return {
+      character: character || '',
+      bundle: bundle || '',
+      name: skinName || '',
+      algorithm: algorithm || 'ultrasharp',
+      scale: Number(scale || 2),
+    }
   }
   if (name === 'exportWallpaper' || name === 'applyWallpaper') {
     const [character, bundle, skinName, options] = args
@@ -80,7 +110,16 @@ function bodyFor(name, args) {
 async function callBackend(name, args) {
   const cfg = API_ACTIONS[name]
   const opts = { method: cfg.method, headers: { 'Content-Type': 'application/json' } }
-  const url = `${API_BASE}${cfg.path}`
+  let url = `${API_BASE}${cfg.path}`
+  if (name === 'getUpscaleVersions') {
+    const [character, bundle, skinName] = args
+    const params = new URLSearchParams()
+    if (character) params.set('character', character)
+    if (bundle) params.set('bundle', bundle)
+    if (skinName) params.set('name', skinName)
+    const qs = params.toString()
+    if (qs) url += `?${qs}`
+  }
   if (cfg.method === 'POST') {
     opts.body = JSON.stringify(bodyFor(name, args))
   }
@@ -93,14 +132,14 @@ async function callBackend(name, args) {
 
 export const metadataUrl = (rel) =>
   import.meta.env.DEV
-    ? DEV_RESOURCES
-      ? `/@fs/${DEV_RESOURCES}/metadata/${rel}`
+    ? DEV_RESOURCES_URL
+      ? `/@fs/${DEV_RESOURCES_URL}/metadata/${rel}`
       : `resources/metadata/${rel}`
     : `resources/metadata/${rel}`
 export const assetUrl = (rel) =>
   import.meta.env.DEV
-    ? DEV_RESOURCES
-      ? `/@fs/${DEV_RESOURCES}/${rel}`
+    ? DEV_RESOURCES_URL
+      ? `/@fs/${DEV_RESOURCES_URL}/${rel}`
       : `resources/${rel}`
     : `resources/${rel}`
 
@@ -143,9 +182,16 @@ export const bridge = {
   listCharacters: () => call('listCharacters'),
   getCharacter: (id) => call('getCharacter', id),
   exportWallpaper: (character, bundle, name, options) => call('exportWallpaper', character, bundle, name, options),
-  exportImage: (character, bundle, name) => call('exportImage', character, bundle, name),
+  exportImage: (character, bundle, name, upscaleVersion) => call('exportImage', character, bundle, name, upscaleVersion),
   applyWallpaper: (character, bundle, name, options) => call('applyWallpaper', character, bundle, name, options),
   getPalette: (character, bundle, name, opts) => call('getPalette', character, bundle, name, opts),
+  bgUpscaleStatus: (character, bundle, name) => call('bgUpscaleStatus', character, bundle, name),
+  upscaleSkinBg: (character, bundle, name, algorithm, scale) => call('upscaleSkinBg', character, bundle, name, algorithm, scale),
+  restoreSkinBg: (character, bundle, name) => call('restoreSkinBg', character, bundle, name),
+  getUpscaleVersions: (character, bundle, name) => call('getUpscaleVersions', character, bundle, name),
+  upscaleSkin: (character, bundle, name, options) => call('upscaleSkin', character, bundle, name, options),
+  deleteUpscaleVersion: (character, bundle, name, version) => call('deleteUpscaleVersion', character, bundle, name, version),
+  ensureVoice: (character, bundle, name) => call('ensureVoice', character, bundle, name),
   downloadSkin: (character, bundle, name, downloadId) => call('downloadSkin', character, bundle, name, downloadId),
   cancelDownload: (id) => call('cancelDownload', id),
   exportImageData: (character, bundle, name, dataUrl, index) => call('exportImageData', character, bundle, name, dataUrl, index),

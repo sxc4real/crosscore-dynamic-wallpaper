@@ -44,6 +44,11 @@ class WallpaperStaticExporter(ExporterPlugin):
         asset = skin.get("asset") or {}
         src_dir = Path(options["root"]) / "resources" / str(asset.get("dir") or "")
         image = str(asset.get("image") or "painting.png")
+        upscale_ver = str(options.get("upscaleVersion") or "").strip()
+        if upscale_ver and upscale_ver != "none":
+            up_img = src_dir / f"painting_{upscale_ver}.png"
+            if up_img.is_file():
+                image = up_img.name
         source = src_dir / image
         if not source.is_file():
             raise FileNotFoundError(f"静态立绘不存在: {source}")

@@ -16,16 +16,31 @@ export function invalidateCache() {
   cache = null
 }
 
+async function fetchRequiredJson(rel) {
+  const resp = await fetch(metadataUrl(rel), { cache: 'no-store' })
+  if (!resp.ok) throw new Error(`${rel} HTTP ${resp.status}`)
+  return resp.json()
+}
+
+async function fetchOptionalJson(rel, fallback) {
+  try {
+    const resp = await fetch(metadataUrl(rel), { cache: 'no-store' })
+    if (!resp.ok) return fallback
+    return await resp.json()
+  } catch {
+    return fallback
+  }
+}
+
 async function loadAll() {
   if (cache) return cache
   // 打包版静态服务器默认允许浏览器缓存（Last-Modified 启发式缓存）：
   // 下载/提取后 local_skins.json 会更新，若不禁用缓存会读到旧文件，
   // 导致"下载完但界面仍显示未下载、预览不出来"。统一 no-store。
-  const noCache = { cache: 'no-store' }
   const [characters, skins, local] = await Promise.all([
-    (await fetch(metadataUrl('characters.json'), noCache)).json(),
-    (await fetch(metadataUrl('skins.json'), noCache)).json(),
-    (await fetch(metadataUrl('local_skins.json'), noCache)).json(),
+    fetchRequiredJson('characters.json'),
+    fetchRequiredJson('skins.json'),
+    fetchOptionalJson('local_skins.json', []),
   ])
   const byCharacter = {}
   for (const c of characters) {

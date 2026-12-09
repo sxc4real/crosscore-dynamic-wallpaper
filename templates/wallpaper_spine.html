@@ -147,13 +147,16 @@ window.__CROSS_INIT = {
   window.addEventListener('resize', function () {
     app.setLayout(layoutControl.state);
   });
-  // 提示语在首次互动后淡出
-  canvas.addEventListener('pointerup', function () {
+  // 提示语在首次点击后淡出
+  canvas.addEventListener('click', function () {
     var hint = document.getElementById('hint');
     if (hint) hint.style.opacity = '0';
   }, { once: true });
 
   window.wallpaperPropertyListener = {
+    setPaused: function (isPaused) {
+      if (app && app.setPaused) app.setPaused(!!isPaused);
+    },
     applyUserProperties: function (properties) {
       try { layoutControl.applyUserProperties(properties); } catch (e) {}
       var opts = {};

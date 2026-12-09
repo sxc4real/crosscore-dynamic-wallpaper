@@ -37,6 +37,24 @@ def _catalog() -> dict[str, dict]:
     return {str(item.get("painting") or "").lower(): item for item in skins}
 
 
+_PAGE_META_KEYS = {"size", "format", "filter", "repeat", "pma", "scale"}
+
+
+def _atlas_pages(atlas_path: Path) -> list[str]:
+    """读取 .atlas 引用的全部贴图页文件名（用于校验资源完整性）。"""
+    lines = atlas_path.read_text(encoding="utf-8", errors="replace").splitlines()
+    pages: list[str] = []
+    for idx, raw in enumerate(lines):
+        s = raw.strip()
+        if not s or ":" in raw or raw.startswith((" ", "\t")):
+            continue
+        if idx + 1 < len(lines) and ":" in lines[idx + 1]:
+            key = lines[idx + 1].split(":", 1)[0].strip()
+            if key in _PAGE_META_KEYS:
+                pages.append(s)
+    return pages or ["character.png"]
+
+
 def build() -> list[dict]:
     catalog = _catalog()
     out: list[dict] = []
@@ -55,13 +73,17 @@ def build() -> list[dict]:
                 }
             else:
                 model = folder / "character.json"
-                if not model.is_file() or not (folder / "character.atlas").is_file():
+                atlas = folder / "character.atlas"
+                if not model.is_file() or not atlas.is_file():
+                    continue
+                pages = _atlas_pages(atlas)
+                if not all((folder / Path(p).name).is_file() for p in pages):
                     continue
                 asset = {
                     "dir": f"extracted/spine/{folder.name}",
                     "model": "character.json",
                     "atlas": "character.atlas",
-                    "image": "character.png",
+                    "image": Path(pages[0]).name,
                 }
                 meta = folder / "spine.json"
                 if meta.is_file():

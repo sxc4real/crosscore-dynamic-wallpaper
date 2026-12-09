@@ -11,8 +11,8 @@
 </template>
 
 <script setup>
-import { computed, onBeforeUnmount, onMounted, ref, watch } from 'vue'
-import { assetUrl } from '../bridge'
+import { computed, onActivated, onBeforeUnmount, onDeactivated, onMounted, ref, watch } from 'vue'
+import { assetUrl, bridge } from '../bridge'
 
 const props = defineProps({
   skin: { type: Object, required: true },
@@ -27,6 +27,8 @@ const props = defineProps({
   areas: { type: Boolean, default: false },
   palette: { type: Array, default: () => [] },
   bgMode: { type: String, default: 'auto' },
+  cacheKey: { type: [String, Number], default: '' },
+  atlasFile: { type: String, default: '' },
 })
 const emit = defineEmits(['error', 'animations', 'scale-change', 'pan-change'])
 
@@ -37,12 +39,23 @@ const subtitle = ref('')
 const areasEmpty = ref(false)
 let app = null
 let panBase = null
+let disposed = false
+let mountSeq = 0
 // 当前动作配置与热区叠加层状态（叠加层直接操作 DOM，避免每帧触发响应式更新）
 let currentActions = null
 let areaEls = []
 let areaRaf = 0
 
-const voiceId = computed(() => props.skin?.voice_id || '')
+function hasActionAudio(sk) {
+  const aud = sk?.actions?.audio || {}
+  return Object.values(aud).some((v) => v && v.cue)
+}
+
+const voiceId = computed(() => {
+  const vid = props.skin?.voice_id
+  if (vid) return String(vid)
+  return hasActionAudio(props.skin) ? (props.skin?.painting || '') : ''
+})
 const assetDir = computed(() => {
   const dir = props.skin?.asset?.dir || ''
   return dir ? assetUrl(`${dir}/`) : ''
@@ -51,14 +64,26 @@ const voiceBase = computed(() => (voiceId.value ? assetUrl(`voice/${voiceId.valu
 
 async function loadVoice() {
   if (!voiceId.value) return null
+  const sk = props.skin
   try {
     const resp = await fetch(assetUrl(`voice/${voiceId.value}/voice.json`), { cache: 'no-store' })
-    if (!resp.ok) return null
-    const data = await resp.json()
-    return { lines: data.lines || [], base: voiceBase.value }
-  } catch (e) {
-    return null
-  }
+    if (resp.ok) {
+      try {
+        const data = await resp.json()
+        if (data && Array.isArray(data.lines) && data.lines.length) {
+          return { lines: data.lines, base: voiceBase.value }
+        }
+      } catch (e) { /* dev 下 /@fs/ 缺文件会 SPA-fallback 成 HTML，继续走按需补全 */ }
+    }
+  } catch (e) { /* 静态读失败则走后端按需补全 */ }
+  try {
+    const ensured = await bridge.ensureVoice(sk?.character, sk?.bundle, sk?.name)
+    const v = ensured && ensured.ok ? ensured.voice : null
+    if (v && Array.isArray(v.lines) && v.lines.length) {
+      return { lines: v.lines, base: voiceBase.value }
+    }
+  } catch (e) { /* 后端未启动时静默降级 */ }
+  return null
 }
 
 async function loadActions(voice) {
@@ -106,6 +131,7 @@ async function loadActions(voice) {
         const info = (raw.audio || {})[String(aid)] || {}
         const file = files[info.cue]
         if (file) audio.push({ file, text: info.text || '' })
+        else if (info.text) audio.push({ file: '', text: info.text })
       }
       const entry = {
         name: item.sName,
@@ -143,22 +169,27 @@ async function loadActions(voice) {
 }
 
 async function mountApp() {
-  if (!canvasRef.value || !assetDir.value) return
+  if (disposed || !canvasRef.value || !assetDir.value) return
   if (typeof window.SpineApp === 'undefined' || typeof window.spine === 'undefined') {
     emit('error', 'Spine 运行时未加载')
     return
   }
   destroy()
-  const voice = props.voice ? await loadVoice() : null
+  const seq = ++mountSeq
+  const voice = (props.voice ? await loadVoice() : null) || { lines: [], base: '' }
+  if (disposed || seq !== mountSeq) return
   const actions = await loadActions(voice)
+  if (disposed || seq !== mountSeq || !canvasRef.value) return
   currentActions = actions
   const palette = props.palette && props.palette.length
     ? props.palette
     : ['#1d3f6e', '#0e1b33', '#13294d', '#0b0f17']
+  const bust = props.cacheKey || Date.now()
   app = window.SpineApp.create(canvasRef.value, {
     prefix: assetDir.value,
-    atlasPath: 'character.atlas',
+    atlasPath: props.atlasFile || 'character.atlas',
     jsonPath: 'character.json',
+    cacheBust: bust,
     voice,
     actions,
     background: { palette, mode: props.bgMode === 'auto' ? 'monet' : props.bgMode },
@@ -207,11 +238,13 @@ async function mountApp() {
 }
 
 function destroy() {
+  mountSeq += 1
   if (app) {
     app.destroy()
     app = null
   }
   ready.value = false
+  subtitle.value = ''
   currentActions = null
   areasEmpty.value = false
   clearAreas()
@@ -308,7 +341,16 @@ function captureCover() {
 }
 
 onMounted(mountApp)
-onBeforeUnmount(destroy)
+onActivated(() => {
+  if (app && app.setPaused) app.setPaused(false)
+})
+onDeactivated(() => {
+  if (app && app.setPaused) app.setPaused(true)
+})
+onBeforeUnmount(() => {
+  disposed = true
+  destroy()
+})
 
 watch(() => props.skin?.key, () => { destroy(); mountApp() })
 watch(

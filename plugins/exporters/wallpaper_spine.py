@@ -6,6 +6,7 @@ import json
 import shutil
 from pathlib import Path
 
+from core.bg_upscaler import atlas_page_files
 from core.registry import ExporterPlugin
 from core.voice import export_voice
 from core.wallpaper import (
@@ -111,9 +112,10 @@ def _build_actions(skin: dict, src_dir: Path, voice_config: dict | None) -> dict
             info = audio_map.get(str(aid)) or {}
             cue = info.get("cue") or ""
             file = voice_files.get(cue)
-            if not file:
-                continue
-            audio.append({"file": file, "text": info.get("text") or ""})
+            if file:
+                audio.append({"file": file, "text": info.get("text") or ""})
+            elif info.get("text"):
+                audio.append({"file": "", "text": info.get("text")})
         entry = {
             "name": name,
             "type": item.get("sType"),
@@ -169,16 +171,27 @@ class WallpaperSpineExporter(ExporterPlugin):
         src_dir = Path(options["root"]) / "resources" / str(asset.get("dir") or "")
         model_name = str(asset.get("model") or "character.json")
         atlas_name = str(asset.get("atlas") or "character.atlas")
-        image_name = str(asset.get("image") or "character.png")
+        upscale_ver = str(options.get("upscaleVersion") or "").strip()
+        if upscale_ver and upscale_ver != "none":
+            up_atlas = src_dir / f"character_{upscale_ver}.atlas"
+            if up_atlas.is_file():
+                atlas_name = up_atlas.name
+
         for name, dest_name in (
             (model_name, "character.json"),
             (atlas_name, "character.atlas"),
-            (image_name, "character.png"),
         ):
             source = src_dir / name
             if not source.is_file():
                 raise FileNotFoundError(f"Spine 产物缺失: {source}")
             shutil.copy2(source, assets / dest_name)
+
+        # 按导出 atlas 声明复制全部贴图页（兼容原生多页、独立背景超分与整图超分变体）
+        for page_name in atlas_page_files(assets / "character.atlas"):
+            extra_tex = src_dir / Path(page_name).name
+            if not extra_tex.is_file():
+                raise FileNotFoundError(f"Spine 纹理页缺失: {extra_tex}")
+            shutil.copy2(extra_tex, assets / Path(page_name).name)
 
         vendor = proj / "vendor"
         vendor.mkdir(parents=True, exist_ok=True)

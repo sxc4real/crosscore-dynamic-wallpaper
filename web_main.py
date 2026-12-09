@@ -17,10 +17,10 @@ import webview
 from core.applog import setup_logging
 from web_backend import WebApi
 
-DEV_URL = "http://127.0.0.1:5173"
-# 开发模式下后端由 scripts/start_dev.py 以独立进程启动（默认 8766），
+DEV_URL = "http://127.0.0.1:5181"
+# 开发模式下后端由 scripts/start_dev.py 以独立进程启动（默认 8862），
 # 窗口关闭时通过该端口通知后端做退出清理（尽力而为，失败静默）。
-BACKEND_PORT = int(os.environ.get("DW_BACKEND_PORT", "8766"))
+BACKEND_PORT = int(os.environ.get("DW_BACKEND_PORT", "8862"))
 CLEANUP_URL = f"http://127.0.0.1:{BACKEND_PORT}/api/library/cleanup-bundles"
 APP_DATA = Path(os.environ.get("APPDATA", str(Path.home()))) / "crosscore-dynamic-wallpaper"
 PREFS_FILE = APP_DATA / "prefs.json"

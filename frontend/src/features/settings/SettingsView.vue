@@ -101,9 +101,8 @@
 
       <n-card title="数据更新" size="small" class="wc-card">
         <p class="dim">
-          游戏更新后点「更新资源清单」：重新下载社区整理的 Lua 配置表 + CDN 资源清单，
-          并全量探测 CDN 上的新立绘/Spine（约 5000 个候选，通常 5~10 分钟），完成后新角色会出现在图鉴里。
-          社区配置仓库（AXiX-official/CrossCoreLuascripts）若还没跟进当天更新，新角色会稍晚出现。
+          游戏更新后点「同步图鉴数据」或「更新资源清单」：从 GameKee 队员图鉴同步最新角色/装束中文名，
+          并拉取 CDN 清单与资源探测。图鉴尚未更新中文名的新资源会先以资源名显示，待图鉴补充后再点更新即可自动匹配中文名。
         </p>
         <div class="row" style="margin-bottom: 6px">
           <n-button size="small" secondary :loading="syncing" @click="syncWiki">

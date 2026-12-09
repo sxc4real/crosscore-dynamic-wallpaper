@@ -5,10 +5,10 @@
   python scripts/build_pack.py
 
 为什么必须强制 packaged 前端：
-  - 前端 API 地址来自 frontend/.env.packaged（VITE_API_BASE=http://127.0.0.1:8770）；
+  - 前端 API 地址来自 frontend/.env.packaged（VITE_API_BASE=http://127.0.0.1:8873）；
   - 只要 frontend/dist 被普通 `npm run build`（无 --mode packaged）覆盖过一次，
-    打包版就会去连开发版后端 8766，表现是"后端服务未启动 / 下载失败 / 显示开发机数据"；
-  - 本脚本每次打包前重新构建前端并校验产物里只有 8770，杜绝该问题复发。
+    打包版就会去连开发版后端 8862，表现是"后端服务未启动 / 下载失败 / 显示开发机数据"；
+  - 本脚本每次打包前重新构建前端并校验产物里只有 8873，杜绝该问题复发。
 """
 
 from __future__ import annotations
@@ -71,10 +71,10 @@ def main() -> int:
     r = run(["node", str(VITE_JS), "build", "--mode", "packaged"], cwd=FRONTEND, timeout=300)
     ok = check("前端构建（--mode packaged）", r.returncode == 0) and ok
 
-    # 2) 前端产物校验：必须有 8770，且无 8766
+    # 2) 前端产物校验：必须有 8873，且无 8862
     src_dist = FRONTEND / "dist"
-    ok = check("前端 API 指向 127.0.0.1:8770", assets_have(src_dist, "127.0.0.1:8770")) and ok
-    ok = check("前端无 8766 残留", not assets_have(src_dist, "127.0.0.1:8766")) and ok
+    ok = check("前端 API 指向 127.0.0.1:8873", assets_have(src_dist, "127.0.0.1:8873")) and ok
+    ok = check("前端无 8862 残留", not assets_have(src_dist, "127.0.0.1:8862")) and ok
 
     # 3) PyInstaller
     # 注意：.venv/Scripts/pyinstaller.exe 在部分机器上是坏入口（静默失败 exit 1），
@@ -113,8 +113,8 @@ def main() -> int:
 
     # 5) 打包版前端 API 回归检查（最关键）
     packed_dist = INTERNAL / "frontend" / "dist"
-    ok = check("打包版前端指向 127.0.0.1:8770", assets_have(packed_dist, "127.0.0.1:8770")) and ok
-    ok = check("打包版前端无 8766 残留", not assets_have(packed_dist, "127.0.0.1:8766")) and ok
+    ok = check("打包版前端指向 127.0.0.1:8873", assets_have(packed_dist, "127.0.0.1:8873")) and ok
+    ok = check("打包版前端无 8862 残留", not assets_have(packed_dist, "127.0.0.1:8862")) and ok
 
     print()
     if ok:

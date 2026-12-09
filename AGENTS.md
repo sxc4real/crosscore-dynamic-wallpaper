@@ -11,12 +11,17 @@ AGENTS.md，本文件只记录交错战线专属层与实测结论）。
 ### 1. CDN
 
 ```text
-基础地址  https://cdn.megagamelog.com/cross/release/{platform}/curr/
+基础地址  https://cdn.megagamelog.com/cross/release/{platform}/{channel}/
 platform  android | ios（两端资源一致，默认 android）
+channel   curr_1（海外/未和谐优先通道） | curr（国服主通道，同时提供 sounds/）
 ```
 
-- **关键坑**：镜像清单里常见 `curr_1` / `curr_new_1` 通道，但 `curr_1` 只有 `Custom/`，
-  `sounds/` 与 `videos/` 全部 404；只有 **`curr`** 通道同时提供 `Custom/` 与 `sounds/`。
+- **通道分工（2026-12 实测修正）**：`curr_1` 只有 `Custom/`（`sounds/` 与 `videos/` 全部 404），
+  但对大量新皮肤与重度和谐装束（如 `70440_skin_sunrise04_spine`、`75030_break_supersonico_spine`、
+  `70030_skin_poseidon03_asmr_spine`、`3048_ushuaia03_draw`）保留着**完整未和谐原版独立包**；
+  部分老装束在 `curr_1` 上仅存 ~24KB 依赖引用壳（`deps: ignore_abs_*`，缺 `Texture2D`/`TextAsset`）。
+  因此 `plugins/sources/crosscore_cdn.py` 对 `Custom/` 按 **`curr_1`（验包确认含完整贴图/骨架）
+  → `curr`（国服兜底）→ GameKee（限速尾补）** 顺序下载；`sounds/` 固定走 `curr`。
 - 资源键（`Custom/...`、`sounds/...`）整段拼在基础地址后面，大小写敏感。
 - 无签名/Token/Referer 校验，普通 GET 即可。
 - 官方 ilist 已失效（1 字节）；清单缓存来自镜像
@@ -191,9 +196,12 @@ mock/api 按第一条取会读到旧类型。
   应用也继续收），所以在别的应用里点一下也可能传进页面：
   - 有热区配置的装束，点热区外**不再**触发粗略判定（历史上代码无条件执行，
     任何落到角色范围内的点击都会冒「接触」台词，和注释写的“没有热区配置时”不符）。
-  - pointerdown/pointerup 带页面焦点守卫：页面获得过焦点后只在仍有焦点时响应
-    （点桌面时 WE 会把焦点给壁纸页面，切走后焦点转走）；从未获得过焦点的宿主
-    保持原行为，避免互动整体失效。
+  - 点击互动必须绑定原生 `click` 事件（与无期迷途 / MyGO 一致），**禁止**在 `pointerup`
+    或裸 `pointerdown` 上直接触发动作/语音；`gesture` 拖拽需等 `pointermove > 4px`
+    再启动。实测 WE 离屏 CEF 在 `playbackfocus: run` 下 `document.hasFocus()` 仍可能
+    保持 `true`，仅靠 `hasFocus()` 守卫无法拦住全局钩子注入的 `pointerdown/pointerup`。
+  - 同时保留实时 `pageActive()` 守卫（`!destroyed && !paused && !document.hidden &&
+    document.hasFocus()`，**禁止** `!focusSeen` 放行），且失焦清理 `dragState`/`pendingDrag`。
   - WE 侧可选的“静音开关”：设置 → 播放 → 其他应用获得焦点时 = 暂停。
 - **WE 属性（导出面板）**：语音/点击互动/台词字幕/音量/目标帧率/交互区域/开场动画。
   待机语音间隔与动画速度**不导出为 WE 属性**（用户不需要调）——运行时用固定默认值
@@ -217,6 +225,39 @@ mock/api 按第一条取会读到旧类型。
   在 WebGL 里画（palette + monet/frost/star/solid），`vivid()` 会把深色机甲配色
   提亮，否则整屏发黑。
 - 封面：预览页 `captureCover()` 截 1280×720 完整立绘；后端兜底用 `cover.png`。
+- **自动取景与居中纪律（防黑框/防粒子撑爆/切角视角重置，2026-12 实测沉淀）**：
+  - **禁止在 `setToSetupPose()` 下直接调用 `skeleton.getBoundsRect()`**：交错战线许多
+    皮肤在 Setup Pose 挂着入场黑幕/隐藏件（如 `heiping`、`shockBlack`、`UI_black`
+    即使 `alpha=0` 也会被 Spine 原生 `getBoundsRect()` 计入边界）或外框遮罩，直接测会把
+    人物挤成一角或缩成小方块。
+  - **先应用 `idle` 再用同上下文透明 FBO 扫描真实像素（参考 ArtHub）**：
+    `spine-app.js` 在 `setup()` 内先用临时 `AnimationState` 采样 `idle`（`t=0.1`）：
+    1. `measureVisibleBounds` 按 `drawOrder` 跳过 `slot.color.a <= 0.001`、未激活骨骼及
+       外框黑边槽（`TX_BG_black*`、`tx_heiping*`、`heiping*`、`heikuang`、`AAAkuang`、
+       `bgkuang*`、`camera_black`、`UI_black*`、`shockBlack`）；注意**不可**盲目按
+       `box`/`black` 子串匹配（如赫拉 `box` 是浴缸盒、昆仑 `box1/2` 是礼盒道具，属于主体）。
+    2. `refinePixelBounds` 复用**主画布同一个 WebGL context**，开一张 ≤512px 的透明
+       离屏 FBO 单独绘制一次骨架（仅用于测框，必须还原 FBO/Viewport/Camera 并清除临时 pose，
+       避免影响 `in` 入场第 0 帧），`gl.readPixels` 扫描 `alpha > 8` 像素的行列直方图，
+       把两端外围各 1% 的离散像素（若能将跨度收窄到 <80%）当作远端飞散粒子裁掉；若单轮收窄
+       超过 55% 再二次精修一遍。
+  - **静态黑边外框绘制期屏蔽**：`paintWorld()` 在非 `in` 动画期间对 `DRAW_MATTE_SLOTS`
+    （`TX_BG_black*`、`tx_heiping*`、`heikuang`、`AAAkuang`、`bgkuang*`、`camera_black`）
+    临时置透明，防止宽屏黑条遮挡壁纸背景渐变/超分图。
+  - **切角色/装束必重置视角状态**：`GalleryView.vue` 必须监听 `currentSkin.value?.key`
+    变化，将 `scale=100`、`offsetX=0`、`offsetY=0`、`alignment='center'` 复位，避免上个
+    角色的缩放与拖拽偏移串到新角色上；同时必须监听 `key` 而非对象引用，防止同装束
+    下载完成或超分刷新列表时误清当前调整。
+- **AI 超分与背景单独超分共存（`core/upscaler.py` + `core/bg_upscaler.py`）**：
+  - 全图多版本 AI 超分（`UpscaleCard.vue`，`/api/upscale*`）支持四引擎/模型：
+    `waifu2x`、`realcugan`、`realesr`（2x animevideov3 / 4x x4plus-anime）与
+    `ultrasharp`（`4x-UltraSharp-fp16`，2x 自动走 4x→2x 下采样），输出非破坏性副本
+    `character_<tag>.atlas` / `character_<tag>.png` 或 `painting_<tag>.png`；
+    同时在页面中保留 Spine `BgUpscaleCard.vue`（`/api/bg-upscale/*`）按背景切片独立超分与还原。
+  - **Unity 压缩贴图不预拉大**：Spine 贴图小于 `.atlas` `size:` 时（如 2048px vs 4096px），
+    直接对原生像素跑超分并把 `.atlas` `size:` 乘 `scale`，避免 4x 撑爆显存/WebGL。
+  - **后端 `Handler._query` 必用 `parse_qs`**：`GET /api/upscale/versions` 传中文角色/装束名，
+    不解码会导致 `resolve_skin` 查无此人、刚超分出的版本在列表刷新时被洗回「原画质」。
 
 ## 四、验收清单
 

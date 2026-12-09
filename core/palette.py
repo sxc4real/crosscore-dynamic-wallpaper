@@ -17,15 +17,15 @@ DARKEN = 0.7
 
 # 超分衍生贴图/临时产物的命名（与 core/upscaler.py 的产物一致）：
 # texture_00_realesr_4x.png、painting_waifu2x_2x_n0_tta.png、_tmp_rgb_*.png
-_UPSCALE_ARTIFACT_RE = re.compile(r"(waifu2x|realcugan|realesr)_\d+x", re.IGNORECASE)
+_UPSCALE_ARTIFACT_RE = re.compile(r"(waifu2x|realcugan|realesr|ultrasharp)_\d+x", re.IGNORECASE)
 # 纯色背景只接受 #rgb/#rrggbb 形式，避免把任意字符串拼进 CSS 声明
 _SOLID_COLOR_RE = re.compile(r"^#[0-9a-fA-F]{3,8}$")
 
 
 def _is_original_texture(path: Path) -> bool:
-    """取色只认原始素材：超分衍生图和 _tmp_ 临时文件体积更大但不可靠。"""
+    """取色只认原始素材：超分衍生图、背景分页和 _tmp_ 临时文件不参与取色。"""
     name = path.name
-    return not (name.startswith("_tmp") or _UPSCALE_ARTIFACT_RE.search(name))
+    return not (name.startswith(("_tmp", "character_bg")) or _UPSCALE_ARTIFACT_RE.search(name))
 
 
 def _open_rgba(path) -> Image.Image:

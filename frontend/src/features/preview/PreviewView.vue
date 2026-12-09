@@ -50,7 +50,7 @@
               <SpinePreview
                 v-else-if="currentSkin.type === 'spine' && currentSkin.asset"
                 ref="previewEl"
-                :key="currentSkin.key"
+                :key="`${currentSkin.key}|${upscaleVersion}|${bgRenderNonce}`"
                 :skin="currentSkin"
                 :scale="scale"
                 :offset-x="offsetX"
@@ -63,6 +63,8 @@
                 :areas="areasOn"
                 :palette="bgColors"
                 :bg-mode="bgStyle"
+                :cache-key="bgRenderNonce"
+                :atlas-file="upscaleAtlasFile"
                 @animations="onAnimations"
                 @error="onEngineError"
                 @scale-change="scale = $event"
@@ -70,11 +72,12 @@
               />
               <StaticPreview
                 v-else-if="currentSkin.type === 'static' && currentSkin.asset"
-                :key="currentSkin.key"
+                :key="`${currentSkin.key}|${upscaleVersion}`"
                 :skin="currentSkin"
                 :scale="scale"
                 :offset-x="offsetX"
                 :offset-y="offsetY"
+                :image-file="upscaleImageFile"
                 @scale-change="scale = $event"
                 @pan-change="offsetX = $event.x; offsetY = $event.y"
                 @error="onEngineError"
@@ -136,6 +139,18 @@
 
             <div class="panel-title">缩放</div>
             <n-slider v-model:value="scale" :min="20" :max="800" :step="5" />
+
+            <UpscaleCard
+              v-model="upscaleVersion"
+              :skin="currentSkin"
+              @update:info="upscaleInfo = $event"
+            />
+
+            <BgUpscaleCard
+              :skin="currentSkin"
+              style="margin-top: 14px"
+              @reloaded="onBgUpscaleReloaded"
+            />
 
             <n-button type="primary" block style="margin-top: 18px" @click="drawer = true">
               导出为壁纸
@@ -231,6 +246,8 @@ import Live2DPreview from '../../components/Live2DPreview.vue'
 import StaticPreview from '../../components/StaticPreview.vue'
 import SpinePreview from '../../components/SpinePreview.vue'
 import SpineControls from '../../components/SpineControls.vue'
+import UpscaleCard from '../../components/UpscaleCard.vue'
+import BgUpscaleCard from '../../components/BgUpscaleCard.vue'
 
 const route = useRoute()
 const router = useRouter()
@@ -264,6 +281,20 @@ const stageWrapRef = ref(null)
 const stageRef = ref(null)
 const previewEl = ref(null)
 let stageRO = null
+
+const bgRenderNonce = ref(0)
+const upscaleInfo = ref(null)
+const upscaleVersion = ref('none')
+const upscaleAtlasFile = computed(() => {
+  if (upscaleVersion.value === 'none') return ''
+  const v = (upscaleInfo.value?.versions || []).find((x) => x.id === upscaleVersion.value)
+  return currentSkin.value?.type === 'spine' && v ? v.atlas || '' : ''
+})
+const upscaleImageFile = computed(() => {
+  if (upscaleVersion.value === 'none') return ''
+  const v = (upscaleInfo.value?.versions || []).find((x) => x.id === upscaleVersion.value)
+  return currentSkin.value?.type === 'static' && v ? v.image || '' : ''
+})
 
 const STAGE_RATIO = 16 / 9
 
@@ -422,10 +453,16 @@ function exportOptions() {
     voice: voiceOn.value,
     subtitle: subtitleOn.value,
     intro: introOn.value,
+    upscaleVersion: upscaleVersion.value,
     // 完整立绘封面 + 与预览一致的取色（后端用同一调色板重绘封面背景）
     previewImage: exportCover(),
     previewColors: bgColors.value,
   }
+}
+
+function onBgUpscaleReloaded() {
+  upscaleVersion.value = 'none'
+  bgRenderNonce.value += 1
 }
 
 async function doExport() {

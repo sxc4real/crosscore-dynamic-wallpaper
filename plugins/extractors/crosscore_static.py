@@ -5,12 +5,16 @@ from __future__ import annotations
 import shutil
 from pathlib import Path
 
+from PIL import Image, ImageFile
+
+ImageFile.LOAD_TRUNCATED_IMAGES = True
+
 from core.registry import ExtractorPlugin
 from core.unityfs import largest_texture, load_bundle, texture_to_png
 
 
 def _find_asset(bundle_dir: Path) -> Path:
-    for name in ("asset.bin", "bundle.bin"):
+    for name in ("asset.bin", "bundle.bin", "image.bin"):
         path = bundle_dir / name
         if path.is_file():
             return path
@@ -32,13 +36,20 @@ class CrossCoreStaticExtractor(ExtractorPlugin):
         out_dir = Path(args[-1])
         bundle_dir = Path(bundle_path)
         source = _find_asset(bundle_dir)
+        out_dir.mkdir(parents=True, exist_ok=True)
+        if source.name == "image.bin" or b"UnityFS" not in source.read_bytes()[:256]:
+            with Image.open(source) as img:
+                if img.mode != "RGBA":
+                    img = img.convert("RGBA")
+                img.save(out_dir / "painting.png")
+                width, height = img.size
+            return {"type": "static", "image": "painting.png", "width": width, "height": height}
 
         env = load_bundle(source)
         texture = largest_texture(env)
         if texture is None:
             raise ValueError(f"资源包内没有 Texture2D: {source}")
 
-        out_dir.mkdir(parents=True, exist_ok=True)
         width, height = texture_to_png(texture, out_dir / "painting.png")
 
         face = bundle_dir / "face.bin"

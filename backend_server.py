@@ -1,6 +1,6 @@
 """本地后端 API 服务：资源下载/提取/导出/取色等接口，供前端（浏览器/桌面）调用。
 
-启动: python backend_server.py [端口]   （默认 8766）
+启动: python backend_server.py [端口]   （默认 8862）
 
 M0 里程碑说明：本项目为 交错战线 动态壁纸工具的空壳骨架——
 后端可启动、路由齐备，但资源来源插件（plugins/sources）尚未注册，
@@ -33,7 +33,31 @@ from core.wallpaper import bg_css  # noqa: E402
 from core.registry import Registry  # noqa: E402
 from core.we_integration import apply_wallpaper  # noqa: E402
 from core.applog import setup_logging  # noqa: E402
+from core.bg_upscaler import (  # noqa: E402
+    ALGORITHMS as BG_UPSCALE_ALGORITHMS,
+    get_bg_upscale_status,
+    restore_spine_background,
+    upscale_spine_background,
+)
+from core.upscaler import (  # noqa: E402
+    ALGORITHMS as UPSCALE_ALGORITHMS,
+    delete_skin_upscale_version,
+    get_skin_upscale_versions,
+    upscale_skin_asset,
+)
 
+def _ensure_runtime_dirs() -> None:
+    """确保源码初次运行所需的运行时目录与空 local_skins.json 存在。"""
+    meta_dir = ROOT / "resources" / "metadata"
+    meta_dir.mkdir(parents=True, exist_ok=True)
+    local_skins = meta_dir / "local_skins.json"
+    if not local_skins.exists():
+        local_skins.write_text("[]", encoding="utf-8")
+    for sub in ("bundles", "extracted", "wallpapers", "exports"):
+        (ROOT / "resources" / sub).mkdir(parents=True, exist_ok=True)
+
+
+_ensure_runtime_dirs()
 registry = Registry(ROOT / "plugins").discover()
 metadata = Metadata(ROOT / "resources" / "metadata")
 library = Library(ROOT / "resources" / "library.db")
@@ -448,9 +472,10 @@ def _run_update_step(report: dict, key: str, tool: str, args: list[str], stage: 
 
 
 def local_skin_asset(character: str, bundle: str, name: str | None = None) -> dict | None:
+    want_bundle = bundle or ""
     hits = [
         loc for loc in metadata.local_skins()
-        if loc.get("character") == character and loc.get("bundle") == bundle
+        if loc.get("character") == character and (loc.get("bundle") or "") == want_bundle
     ]
     if not hits:
         return None
@@ -517,6 +542,7 @@ def _export_project(character: str, bundle: str, name: str | None, options: dict
                 "idleInterval": int(opts.get("idleInterval", 60) or 60),
                 "speed": int(opts.get("speed", 100) or 100),
                 "intro": bool(opts.get("intro", True)),
+                "upscaleVersion": opts.get("upscaleVersion") or "none",
             },
             str(ROOT / "resources" / "wallpapers"),
         )
@@ -571,7 +597,9 @@ def export_skin(character: str, bundle: str, name: str | None, options: dict) ->
     }
 
 
-def export_static_image(character: str, bundle: str, name: str | None = None) -> dict:
+def export_static_image(
+    character: str, bundle: str, name: str | None = None, upscale_version: str | None = None
+) -> dict:
     """把静态立绘原图导出为普通图片到 resources/exports/ 并打开文件夹。"""
     skin = resolve_skin(character, bundle, name)
     if not skin:
@@ -581,13 +609,19 @@ def export_static_image(character: str, bundle: str, name: str | None = None) ->
     asset = local_skin_asset(character, bundle, name)
     if not asset:
         return {"ok": False, "error": "该装束尚未下载，请先下载"}
-    src = ROOT / "resources" / asset["dir"] / asset.get("image", "painting.png")
+    src_dir = ROOT / "resources" / asset["dir"]
+    src = src_dir / asset.get("image", "painting.png")
+    if upscale_version and upscale_version != "none":
+        up_src = src_dir / f"painting_{upscale_version}.png"
+        if up_src.is_file():
+            src = up_src
     if not src.exists():
         return {"ok": False, "error": f"未找到立绘文件: {src}"}
     out_dir = ROOT / "resources" / "exports"
     out_dir.mkdir(parents=True, exist_ok=True)
-    name = "".join(ch for ch in f"{character}_{skin.get('name', '')}" if ch not in '<>:"/\\|?*').rstrip(" .")
-    dest = out_dir / f"{name or 'painting'}.png"
+    clean_name = "".join(ch for ch in f"{character}_{skin.get('name', '')}" if ch not in '<>:"/\\|?*').rstrip(" .")
+    suffix = f"_{upscale_version}" if upscale_version and upscale_version != "none" else ""
+    dest = out_dir / f"{clean_name or 'painting'}{suffix}.png"
     shutil.copy2(src, dest)
     try:
         os.startfile(str(out_dir))  # noqa: S606
@@ -782,17 +816,18 @@ def download_skin(skin: dict, cancel_event: threading.Event | None = None) -> di
         if stale_dir.exists():
             shutil.rmtree(stale_dir, ignore_errors=True)
 
-        # 3) 语音：仅动态立绘需要（点击互动/待机台词）；静态图没有互动，不下载语音
-        if stype == "spine" and skin.get("voice_id"):
+        # 3) 语音：仅动态立绘需要（含无 voice_id 但带 actions.audio 的交错画廊皮肤）
+        if stype == "spine":
             try:
-                from core.voice import ensure_voice
+                from core.voice import ensure_voice, resolve_voice_id
 
-                _emit_stage("正在准备语音", detail=painting)
-                ensure_voice(
-                    skin,
-                    emit=lambda s, d="": _emit_stage(s, detail=d),
-                    cancel_event=cancel_event,
-                )
+                if resolve_voice_id(skin):
+                    _emit_stage("正在准备语音", detail=painting)
+                    ensure_voice(
+                        skin,
+                        emit=lambda s, d="": _emit_stage(s, detail=d),
+                        cancel_event=cancel_event,
+                    )
             except Exception as e:  # noqa: BLE001
                 print(f"[download] {painting} 语音准备失败: {e}")
 
@@ -809,6 +844,54 @@ def download_skin(skin: dict, cancel_event: threading.Event | None = None) -> di
     if not ok:
         result["error"] = "资源下载失败"
     return result
+
+
+def _resolve_spine_dir(character: str, bundle: str, name: str | None = None) -> tuple[dict | None, Path | None, str]:
+    skin = resolve_skin(character, bundle, name)
+    if not skin:
+        return None, None, f"装束不存在: {character}/{bundle}"
+    if skin.get("type") != "spine":
+        return skin, None, "仅 Spine 动态装束支持背景独立超分"
+    asset = local_skin_asset(character, bundle, name)
+    if not asset:
+        return skin, None, "该装束尚未下载，请先下载"
+    sp_dir = ROOT / "resources" / str(asset.get("dir") or "")
+    if not sp_dir.is_dir():
+        return skin, None, f"本地提取目录不存在: {sp_dir}"
+    return skin, sp_dir, ""
+
+
+def bg_upscale_status(character: str, bundle: str, name: str | None = None) -> dict:
+    _, sp_dir, err = _resolve_spine_dir(character, bundle, name)
+    algos = [{"value": k, "label": v["label"]} for k, v in BG_UPSCALE_ALGORITHMS.items()]
+    if err or sp_dir is None:
+        return {"ok": True, "supported": False, "reason": err, "algorithms": algos}
+    return {"ok": True, **get_bg_upscale_status(sp_dir), "algorithms": algos}
+
+
+def upscale_skin_bg(
+    character: str,
+    bundle: str,
+    name: str | None = None,
+    algorithm: str = "ultrasharp",
+    scale: int = 2,
+) -> dict:
+    _, sp_dir, err = _resolve_spine_dir(character, bundle, name)
+    if err or sp_dir is None:
+        return {"ok": False, "error": err or "目录无效"}
+    _emit_stage("正在超分角色背景", detail=f"{algorithm} {scale}x")
+    with _INDEX_LOCK:
+        res = upscale_spine_background(sp_dir, algorithm=algorithm, scale=scale)
+    _emit_stage("背景超分完成" if res.get("ok") else "背景超分失败")
+    return res
+
+
+def restore_skin_bg(character: str, bundle: str, name: str | None = None) -> dict:
+    _, sp_dir, err = _resolve_spine_dir(character, bundle, name)
+    if err or sp_dir is None:
+        return {"ok": False, "error": err or "目录无效"}
+    with _INDEX_LOCK:
+        return restore_spine_background(sp_dir)
 
 
 def open_wallpapers_dir() -> dict:
@@ -836,13 +919,12 @@ def clean_exports() -> dict:
 
 class Handler(BaseHTTPRequestHandler):
     def _query(self, key: str, default: str = "") -> str:
-        """解析查询串 ?key=value。"""
+        """解析查询串 ?key=value（含中文与空格 URL 解码）。"""
+        from urllib.parse import parse_qs
+
         qs = self.path.split("?", 1)[1] if "?" in self.path else ""
-        for part in qs.split("&"):
-            k, _, v = part.partition("=")
-            if k == key:
-                return v
-        return default
+        vals = parse_qs(qs, keep_blank_values=True).get(key)
+        return vals[0] if vals else default
 
     def _send(self, status: int, payload: dict) -> None:
         # 诊断日志：记录前端每次 API 调用的请求与响应（真实窗口排障用）
@@ -930,8 +1012,31 @@ class Handler(BaseHTTPRequestHandler):
             if self.path.startswith("/api/health"):            self._send(200, {"ok": True, "plugins": registry.summary()})
             elif self.path.startswith("/api/library/downloaded"):
                 self._send(200, {"ok": True, "skins": downloaded_with_painting()})
+            elif self.path.startswith("/api/legacy-localstorage"):
+                _mig = Path(os.environ.get("APPDATA", str(Path.home()))) / "crosscore-dynamic-wallpaper" / "migrated_5173.json"
+                _items = json.loads(_mig.read_text(encoding="utf-8")) if _mig.exists() else {}
+                self._send(200, {"ok": True, "items": _items})
             elif self.path.startswith("/api/config"):
                 self._send(200, get_config())
+            elif self.path.startswith("/api/upscale/versions"):
+                character = self._query("character", "")
+                bundle = self._query("bundle", "")
+                name = self._query("name", "") or None
+                skin = resolve_skin(character, bundle, name)
+                asset = local_skin_asset(character, bundle, name)
+                if not skin or not asset:
+                    self._send(200, {
+                        "ok": False,
+                        "error": "装束未下载或不存在",
+                        "versions": [],
+                        "base_resolution": "",
+                        "algorithms": UPSCALE_ALGORITHMS,
+                    })
+                else:
+                    res = get_skin_upscale_versions(
+                        skin.get("type", "spine"), asset.get("dir", ""), resource_root=ROOT / "resources"
+                    )
+                    self._send(200, res)
             else:
                 self._send(404, {"ok": False, "error": "not found"})
         except Exception:  # noqa: BLE001
@@ -1015,7 +1120,12 @@ class Handler(BaseHTTPRequestHandler):
             elif self.path.startswith("/api/export-image"):
                 self._send(
                     200,
-                    export_static_image(data.get("character"), data.get("bundle"), data.get("name")),
+                    export_static_image(
+                        data.get("character"),
+                        data.get("bundle"),
+                        data.get("name"),
+                        data.get("upscaleVersion"),
+                    ),
                 )
             elif self.path.startswith("/api/export"):
                 self._send(
@@ -1037,6 +1147,23 @@ class Handler(BaseHTTPRequestHandler):
                         data.get("options") or {},
                     ),
                 )
+            elif self.path.startswith("/api/voice/ensure"):
+                character = data.get("character")
+                bundle = data.get("bundle")
+                name = data.get("name")
+                skin = resolve_skin(character, bundle, name)
+                if not skin:
+                    self._send(404, {"ok": False, "error": "装束不存在"})
+                elif skin.get("type") != "spine":
+                    self._send(200, {"ok": True, "voice": None})
+                else:
+                    from core.voice import ensure_voice, resolve_voice_id
+
+                    if not resolve_voice_id(skin):
+                        self._send(200, {"ok": True, "voice": None})
+                    else:
+                        voice = ensure_voice(skin)
+                        self._send(200, {"ok": True, "voice": voice})
             elif self.path.startswith("/api/palette"):
                 character = data.get("character")
                 bundle = data.get("bundle")
@@ -1060,6 +1187,77 @@ class Handler(BaseHTTPRequestHandler):
                         "css": css,
                     },
                 )
+            elif self.path.startswith("/api/bg-upscale/status"):
+                self._send(
+                    200,
+                    bg_upscale_status(data.get("character"), data.get("bundle"), data.get("name")),
+                )
+            elif self.path.startswith("/api/bg-upscale/apply"):
+                self._send(
+                    200,
+                    upscale_skin_bg(
+                        data.get("character"),
+                        data.get("bundle"),
+                        data.get("name"),
+                        algorithm=str(data.get("algorithm") or "ultrasharp"),
+                        scale=int(data.get("scale") or 2),
+                    ),
+                )
+            elif self.path.startswith("/api/bg-upscale/restore"):
+                self._send(
+                    200,
+                    restore_skin_bg(data.get("character"), data.get("bundle"), data.get("name")),
+                )
+            elif self.path.startswith("/api/upscale/delete"):
+                character = data.get("character")
+                bundle = data.get("bundle")
+                name = data.get("name")
+                version = data.get("version") or ""
+                skin = resolve_skin(character, bundle, name)
+                asset = local_skin_asset(character, bundle, name)
+                if not skin or not asset:
+                    self._send(404, {"ok": False, "error": "装束不存在或未下载"})
+                else:
+                    res = delete_skin_upscale_version(
+                        skin.get("type", "spine"),
+                        asset.get("dir", ""),
+                        version,
+                        resource_root=ROOT / "resources",
+                    )
+                    self._send(200, res)
+            elif self.path.startswith("/api/upscale"):
+                character = data.get("character")
+                bundle = data.get("bundle")
+                name = data.get("name")
+                scale = int(data.get("scale") or 2)
+                algorithm = data.get("algorithm") or "waifu2x"
+                denoise = int(data.get("denoise") or 0)
+                tta = bool(data.get("tta", False))
+                downsample = bool(data.get("downsample", False))
+                skin = resolve_skin(character, bundle, name)
+                asset = local_skin_asset(character, bundle, name)
+                if not skin or not asset:
+                    self._send(404, {"ok": False, "error": f"装束不存在或未下载: {character}/{bundle}"})
+                else:
+                    stype = skin.get("type", "spine")
+                    _emit_stage("正在超分", detail=f"{character} · {skin.get('name', '')} ({algorithm} {scale}x)")
+                    try:
+                        res = upscale_skin_asset(
+                            stype,
+                            asset.get("dir", ""),
+                            scale=scale,
+                            algorithm=algorithm,
+                            denoise=denoise,
+                            tta=tta,
+                            downsample=downsample,
+                            resource_root=ROOT / "resources",
+                        )
+                        _emit_stage("done", ok=res.get("ok", False), detail=res.get("message", ""))
+                        self._send(200, res)
+                    except Exception as ex:  # noqa: BLE001
+                        logger.exception("超分失败: %s", character)
+                        _emit_stage("done", ok=False, detail=str(ex))
+                        self._send(500, {"ok": False, "error": f"超分失败: {ex}"})
             elif self.path.startswith("/api/open/download-dir"):
                 os.startfile(str(ROOT / "resources" / "bundles"))  # noqa: S606
                 self._send(200, {"ok": True})
@@ -1080,10 +1278,10 @@ class Handler(BaseHTTPRequestHandler):
         pass
 
 
-def main(port: int = 8766) -> None:
+def main(port: int = 8862) -> None:
     """启动后端 API 服务。
 
-    注意：打包版/桌面版会以线程方式调用 main(8770) 传入端口，
+    注意：打包版/桌面版会以线程方式调用 main(8873) 传入端口，
     因此这里**不再**从 sys.argv 读端口（避免被启动参数意外覆盖，
     导致前端连不上后端）。
     """
@@ -1094,5 +1292,5 @@ def main(port: int = 8766) -> None:
 
 
 if __name__ == "__main__":
-    _port = int(sys.argv[1]) if len(sys.argv) > 1 else 8766
+    _port = int(sys.argv[1]) if len(sys.argv) > 1 else 8862
     main(_port)
