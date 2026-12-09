@@ -25,8 +25,9 @@ references/
 # 语音解码器（vgmstream 二进制，10MB+）：与 references/ 同策略，
 # 本地机器工具不入库，由 build_pack.py 自检保证打包版存在
 tools/vgmstream/
-tools/realcugan-ncnn-vulkan/
-tools/realesrgan-ncnn-vulkan/
-tools/waifu2x-ncnn-vulkan/
+# 背景超分 ncnn 二进制随库分发，克隆后开箱可用
+# tools/realcugan-ncnn-vulkan/
+# tools/realesrgan-ncnn-vulkan/
+# tools/waifu2x-ncnn-vulkan/
 _debug_frames/
 _tmp_*.txt
